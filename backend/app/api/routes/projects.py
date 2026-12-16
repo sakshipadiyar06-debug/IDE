@@ -40,6 +40,7 @@ def create_project(
         owner_id=principal.id,
         name=payload.name.strip(),
         description=payload.description,
+        environment=payload.environment,
         language=payload.language,
         board_id=payload.board_id,
     )

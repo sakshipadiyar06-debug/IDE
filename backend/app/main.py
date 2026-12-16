@@ -1,11 +1,14 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.api.router import api_router
 from app.config import get_settings
-from app.database import engine
+from app.database import engine, get_db
 from app.models import Base
 
 
@@ -39,6 +42,9 @@ def liveness() -> dict[str, str]:
 
 
 @app.get("/health/ready", tags=["health"])
-def readiness() -> dict[str, str]:
-    # Database readiness is covered by Compose health dependencies in this starter.
+def readiness(db: Session = Depends(get_db)) -> dict[str, str]:
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Database is not ready") from exc
     return {"status": "ready"}

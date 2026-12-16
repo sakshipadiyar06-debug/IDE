@@ -64,6 +64,13 @@ class SdkRegistry(Timestamped, Base):
     version: Mapped[str] = mapped_column(String(80), nullable=False)
     framework: Mapped[str] = mapped_column(String(100), nullable=False)
     toolchain: Mapped[str] = mapped_column(String(120), nullable=False)
+    compiler_version: Mapped[str | None] = mapped_column(String(80))
+    toolchain_image: Mapped[str | None] = mapped_column(String(255))
+    toolchain_location: Mapped[str | None] = mapped_column(String(512))
+    required_dependencies: Mapped[list] = mapped_column(JSON_VALUE, default=list, nullable=False)
+    build_commands: Mapped[list] = mapped_column(JSON_VALUE, default=list, nullable=False)
+    output_artifacts: Mapped[list] = mapped_column(JSON_VALUE, default=list, nullable=False)
+    build_profiles: Mapped[dict] = mapped_column(JSON_VALUE, default=dict, nullable=False)
     manifest: Mapped[dict] = mapped_column(JSON_VALUE, default=dict, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     project_mappings: Mapped[list["ProjectSdkMapping"]] = relationship(back_populates="sdk")
@@ -81,12 +88,16 @@ class SdkBoardCompatibility(Base):
 
 class Project(Timestamped, Base):
     __tablename__ = "projects"
-    __table_args__ = (Index("ix_projects_owner_updated", "owner_id", "updated_at"),)
+    __table_args__ = (
+        CheckConstraint("environment in ('arduino', 'platformio', 'esp_idf', 'stm32', 'micropython', 'pico')", name="ck_project_environment"),
+        Index("ix_projects_owner_updated", "owner_id", "updated_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     owner_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    environment: Mapped[str] = mapped_column(String(24), default="platformio", nullable=False)
     language: Mapped[str] = mapped_column(String(40), default="cpp", nullable=False)
     board_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("boards.id", ondelete="SET NULL"))
     owner: Mapped[User] = relationship(back_populates="projects")
@@ -180,7 +191,7 @@ class BuildJob(Base):
 class BuildArtifact(Base):
     __tablename__ = "build_artifacts"
     __table_args__ = (
-        CheckConstraint("artifact_type in ('bin', 'hex', 'elf')", name="ck_build_artifact_type"),
+        CheckConstraint("artifact_type in ('bin', 'hex', 'elf', 'uf2', 'mpy')", name="ck_build_artifact_type"),
         Index("ix_build_artifacts_build_created", "build_id", "created_at"),
     )
 

@@ -29,10 +29,10 @@ services:
   api:
     build:
       context: ./backend
-    env_file:
-      - path: .env
-        required: false
     environment:
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
       DATABASE_URL: postgresql+psycopg://firmware:firmware@db:5432/firmware
       REDIS_URL: redis://redis:6379/0
       AUTO_CREATE_SCHEMA: "true"

@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://firmware:firmware@localhost:5432/firmware"
     redis_url: str = "redis://localhost:6379/0"
     auto_create_schema: bool = False
-    max_project_name_length: int = Field(default=120, ge=1, le=255)
+    max_project_name_length: int = Field(default=120, ge=1, le=120)
 
     @property
     def auth_issuer(self) -> str:
