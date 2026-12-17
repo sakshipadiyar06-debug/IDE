@@ -33,7 +33,13 @@ A dedicated Supabase Free project named `cloud-firmware-studio` has been created
 
 The Supabase dashboard showed a healthy project and an IPv4 session-pooler connection at `aws-1-eu-west-1.pooler.supabase.com:5432`, database `postgres`, user `postgres.xsirhbzaslveklcubvtt`. In Supabase, open **Connect → Direct → Session pooler** and copy its URI. In the local `.env`, set `SUPABASE_DATABASE_URL` to the URI converted to SQLAlchemy's `postgresql+psycopg://` scheme, replace `[YOUR-DATABASE-PASSWORD]` privately, URL-encode special password characters, and append `?sslmode=require`. Do not commit `.env` or share the password in chat. The Compose API uses this value when set; when blank, it uses the local Compose PostgreSQL service. `AUTO_CREATE_SCHEMA=true` creates the starter tables on API startup for this development-only setup; production should use migrations and a least-privilege database role.
 
-Project source storage remains local by default: `STORAGE_BACKEND=local` writes under Compose's persistent `projectfiles` volume and does not use AWS or Supabase object storage. To store source files in Supabase, first create a private Storage bucket named `project-files` (or set `SUPABASE_STORAGE_BUCKET`), then set `STORAGE_BACKEND=supabase` and `SUPABASE_SERVICE_ROLE_KEY` in the ignored backend `.env`. The service role key is backend-only and must never be exposed to the browser. Supabase Storage use is subject to the project's current plan limits; this adapter does not imply that S3 or AWS has been connected.
+Object storage defaults to local: `STORAGE_BACKEND=local` writes under Compose's persistent `projectfiles` volume. For Supabase, create a private Storage bucket named `project-files` (or set `SUPABASE_STORAGE_BUCKET`), then set `STORAGE_BACKEND=supabase` and `SUPABASE_SERVICE_ROLE_KEY` in the ignored backend `.env`. For AWS, create a private S3 bucket, set `STORAGE_BACKEND=s3`, `S3_BUCKET`, and `AWS_REGION`. The S3 adapter uses the AWS SDK credential chain; on EC2, grant a narrowly scoped instance role access to the configured key prefix and do not add static AWS keys to the project. Block public access and grant only `s3:GetObject`, `s3:PutObject`, and `s3:DeleteObject` for that prefix. Supabase Storage use follows the project's plan limits. S3 request, storage, and transfer charges may apply; no bucket or AWS resources are created by this repository.
+
+## Build worker implementation and activation boundary
+
+The worker code is separate from the local Compose API. It polls PostgreSQL, claims queued jobs, uses a local Docker Engine to launch a restricted per-job compiler container, and writes logs/artifacts through the configured storage adapter. For an AWS host, configure `DATABASE_URL`, `STORAGE_BACKEND=s3`, `S3_BUCKET`, `S3_KEY_PREFIX`, and `AWS_REGION`; attach an EC2 role scoped to the selected S3 prefix and ECR image-pull permissions. The worker itself needs Docker Engine access, but the compiler containers never receive the Docker socket. Start the worker process with `python -m app.workers.build_worker` under a process manager after the host and toolchain images are configured.
+
+The seed catalog intentionally has no Docker image digests. Build submission returns `409` until a reviewed image is registered in `sdk_registry.toolchain_image`, and the worker only runs an image already cached by its digest. There is no admin UI for image registration, image-building pipeline, SQS dispatch, or automatic EC2 start/stop controller yet. Do not expose public builds or start the worker until those pieces, host disk quotas, and build-image reviews are in place. EC2/EBS hours, ECR storage, S3 requests/storage/transfer, and CloudWatch usage can consume credits or incur charges. This repository did not create or activate any AWS resources.
 
 ## Database comparison and recommendation
 
@@ -60,11 +66,11 @@ Project source storage remains local by default: `STORAGE_BACKEND=local` writes 
 
 ## Staged rollout
 
-1. Develop locally with Docker Compose and PostgreSQL. Keep build adapters in plan-only mode until the hardened worker contract is implemented.
+1. Develop the web/API locally with Docker Compose and PostgreSQL. Firmware compilation remains disabled in local Compose; the separate worker code is intended for a cloud host.
 2. Integrate Cognito for authentication and S3 for private source snapshots/artifacts. Confirm owner checks use the verified Cognito `sub` and all bucket access is private.
 3. Put FastAPI behind API Gateway HTTP API and Lambda (Mangum) for lightweight API operations. Keep timeouts, memory, payload sizes, CORS, JWT issuer/audience, and secret storage explicit.
-4. Add SQS job records and Docker workers on EC2. Push pinned compiler images to ECR. Start workers on demand, limit concurrency, save logs/artifacts, and stop workers after queue drain. Do not compile inside Lambda.
-5. Connect the React IDE to project/file/build APIs and show real-time build state, build ID, selected board/SDK, timestamps, logs, diagnostics, and per-build artifacts.
+4. Add SQS job dispatch and Docker workers on EC2. Build and review pinned compiler images, push them to ECR, preload them on workers, then limit concurrency and stop workers after queue drain. Do not compile inside Lambda.
+5. Connect the React IDE to project/file/build APIs and extend the current status polling/log views with live build state, diagnostics, and event streaming.
 6. Package the shared WebExtensions code for Chrome, Edge, and Firefox. Test the web IDE independently with extensions disabled. Add Safari later.
 7. Review usage, alarms, build limits, cleanup, log retention, and a monthly cost estimate before expanding concurrency or retention.
 
@@ -102,7 +108,7 @@ Compilation is always cloud-side. Flashing is a separate operation initiated by 
 
 ## Current implementation status
 
-The local starter includes Supabase JWT verification and HttpOnly cookie sessions, an authenticated project dashboard, owner-scoped hierarchical file/folder APIs, Monaco file operations, debounced autosave with revision checks, and local-volume plus optional private Supabase Storage adapters. Local database and Supabase credentials are supplied through the ignored `.env`; this repository does not contain those credentials. Local source storage is not AWS S3. Cognito, API Gateway/Lambda deployment, S3 storage, SQS workers, EC2 Docker execution, ECR images, CloudWatch wiring, browser extension packages, cloud builds, artifact downloads, and flashing are **not yet implemented or provisioned**. Follow the phases above; do not treat the design as a running cloud service.
+The local starter includes Supabase JWT verification and HttpOnly cookie sessions, an authenticated project dashboard, owner-scoped hierarchical file/folder APIs, Monaco autosave with revision checks, local/Supabase/S3 object-storage adapters, a seeded board/SDK catalog, owner-scoped build profiles, build submission/history APIs, and a cloud Docker worker implementation. The seed catalog has no pinned worker image digests, so build submission is rejected. S3 support is code only; no bucket, IAM role, or AWS resources have been provisioned. The worker is not started by local Compose. Local database and Supabase credentials are supplied through the ignored `.env`; this repository does not contain those credentials. Cognito, API Gateway/Lambda deployment, SQS, EC2 worker provisioning, ECR images, CloudWatch wiring, browser extension packages, usable cloud compilation, and flashing are **not yet implemented or provisioned**. Follow the stages above; do not treat the design as an active cloud service.
 
 ## Official pricing references
 

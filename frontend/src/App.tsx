@@ -4,10 +4,10 @@ import {
   Activity, ArrowDownToLine, Bell, Bolt, BookOpen, Braces,
   ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleDot, Cpu,
   FileCode2, FilePlus2, Folder, FolderOpen, FolderPlus, GitBranch,
-  History, Layers3, LoaderCircle, LogOut, PanelBottom, Play, Plus, Search, Settings2,
+  History, Layers3, LoaderCircle, LogOut, MoreVertical, PanelBottom, Play, Plus, Search, Settings2,
   ShieldCheck, SlidersHorizontal, TerminalSquare, Trash2, Pencil, X,
 } from "lucide-react";
-import { ApiError, api, restoreSession, type Environment, type Project, type ProjectFile, type ProjectInput, type UserProfile } from "./api";
+import { ApiError, api, restoreSession, type Board as BoardOption, type BuildJob, type Environment, type Project, type ProjectBuildProfile, type ProjectFile, type ProjectInput, type Sdk, type UserProfile } from "./api";
 
 type EditorFile = ProjectFile & { content?: string; language: string };
 type FileDialogMode = "file" | "folder" | "rename";
@@ -86,6 +86,20 @@ function App() {
   const [inspectorTab, setInspectorTab] = useState("profile");
   const [environment, setEnvironment] = useState("PlatformIO");
   const [board, setBoard] = useState("ESP32 Dev Module");
+  const [boardOptions, setBoardOptions] = useState<BoardOption[]>([]);
+  const [sdkOptions, setSdkOptions] = useState<Sdk[]>([]);
+  const [projectBuildProfile, setProjectBuildProfile] = useState<ProjectBuildProfile | null>(null);
+  const [builds, setBuilds] = useState<BuildJob[]>([]);
+  const [activeBuild, setActiveBuild] = useState<BuildJob | null>(null);
+  const [buildLogs, setBuildLogs] = useState("");
+  const [buildLoading, setBuildLoading] = useState(false);
+  const [buildSubmitting, setBuildSubmitting] = useState(false);
+  const [selectedBoardId, setSelectedBoardId] = useState("");
+  const [selectedSdkId, setSelectedSdkId] = useState("");
+  const [selectedProfileKey, setSelectedProfileKey] = useState("");
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileError, setProfileError] = useState("");
   const [notice, setNotice] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const filesRef = useRef<EditorFile[]>([]);
@@ -95,6 +109,8 @@ function App() {
   const inFlightSaves = useRef(new Map<string, Promise<boolean>>());
   const queuedSaves = useRef(new Set<string>());
   const saveStatesRef = useRef<Record<string, SaveState>>({});
+  const boardSdkRequest = useRef(0);
+  const buildSelectionRef = useRef("");
   filesRef.current = files;
   dirtyRef.current = dirtyFileIds;
   activeProjectRef.current = activeProject;
@@ -149,9 +165,22 @@ function App() {
     return () => { mounted = false; };
   }, []);
 
+  useEffect(() => {
+    if (!activeProject || !activeBuild || !["queued", "running"].includes(activeBuild.status)) return;
+    const projectId = activeProject.id;
+    const buildId = activeBuild.id;
+    const timer = window.setInterval(() => { void refreshBuild(projectId, buildId); }, 2000);
+    return () => window.clearInterval(timer);
+  }, [activeProject?.id, activeBuild?.id, activeBuild?.status]);
+
   const activeFile = files.find((file) => file.id === activeFileId);
   const sourceValue = activeFile?.content ?? "";
   const activeSaveState = activeFile ? saveStates[activeFile.id] ?? (dirtyFileIds.includes(activeFile.id) ? "unsaved" : "saved") : "saved";
+  const selectedSdk = sdkOptions.find((sdk) => sdk.id === selectedSdkId) ?? null;
+  const selectedBuildOption = selectedSdk?.build_profiles.find((profile) => profile.key === selectedProfileKey) ?? null;
+  const profileHasChanges = selectedBoardId !== (projectBuildProfile?.board?.id ?? "")
+    || selectedSdkId !== (projectBuildProfile?.sdk?.id ?? "")
+    || selectedProfileKey !== (projectBuildProfile?.profile?.key ?? "");
 
   function scheduleSave(fileId: string, delay = 700) {
     const existing = saveTimers.current.get(fileId);
@@ -293,8 +322,71 @@ function App() {
       showNotice("Save or reload modified files before starting a build.");
       return;
     }
+    const project = activeProjectRef.current;
+    if (!project || buildSubmitting) return;
     setActivePanel("Build Output");
-    showNotice("Build queue is not connected yet. No code was compiled.");
+    setBuildSubmitting(true);
+    try {
+      const job = await api.submitBuild(project.id);
+      if (activeProjectRef.current?.id !== project.id) return;
+      buildSelectionRef.current = job.id;
+      setActiveBuild(job);
+      setBuilds((current) => [job, ...current.filter((item) => item.id !== job.id)]);
+      setBuildLogs("Build queued. Waiting for an isolated worker.\n");
+      showNotice(`Build ${job.id.slice(0, 8)} queued.`);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not queue this build.");
+    } finally {
+      setBuildSubmitting(false);
+    }
+  }
+
+  async function loadBuildHistory(project: Project) {
+    setBuildLoading(true);
+    try {
+      const history = await api.listBuilds(project.id);
+      if (activeProjectRef.current?.id !== project.id) return;
+      setBuilds(history);
+      const selected = history[0] ?? null;
+      buildSelectionRef.current = selected?.id ?? "";
+      setActiveBuild(selected);
+      setBuildLogs("");
+      if (selected && ["succeeded", "failed", "timed_out", "cancelled"].includes(selected.status)) {
+        const result = await api.getBuildLogs(selected.id);
+        if (activeProjectRef.current?.id === project.id && buildSelectionRef.current === selected.id) setBuildLogs(result.logs);
+      }
+    } catch (error) {
+      if (activeProjectRef.current?.id === project.id) showNotice(error instanceof Error ? error.message : "Could not load build history.");
+    } finally {
+      if (activeProjectRef.current?.id === project.id) setBuildLoading(false);
+    }
+  }
+
+  async function refreshBuild(projectId: string, buildId: string) {
+    try {
+      const job = await api.getBuild(buildId);
+      if (activeProjectRef.current?.id !== projectId) return;
+      setBuilds((current) => current.map((item) => item.id === job.id ? job : item));
+      setActiveBuild((current) => current?.id === job.id ? job : current);
+      if (buildSelectionRef.current === job.id && ["succeeded", "failed", "timed_out", "cancelled"].includes(job.status)) {
+        const result = await api.getBuildLogs(job.id);
+        if (activeProjectRef.current?.id === projectId && buildSelectionRef.current === job.id) setBuildLogs(result.logs);
+      }
+    } catch (error) {
+      if (activeProjectRef.current?.id === projectId) showNotice(error instanceof Error ? error.message : "Could not refresh build status.");
+    }
+  }
+
+  async function selectBuild(job: BuildJob) {
+    buildSelectionRef.current = job.id;
+    setActiveBuild(job);
+    setBuildLogs(job.status === "queued" || job.status === "running" ? "Build is still running. Logs are saved when the worker finishes.\n" : "Loading build logs…");
+    try {
+      const result = await api.getBuildLogs(job.id);
+      if (buildSelectionRef.current === job.id) setBuildLogs(result.logs);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not load build logs.");
+    }
   }
 
   async function handleSignIn(email: string, password: string) {
@@ -370,6 +462,66 @@ function App() {
     showNotice(`Created ${created.name}. Add its source and configuration files in the IDE.`);
   }
 
+  async function handleRenameProject(project: Project) {
+    const name = window.prompt("Project name", project.name);
+    if (name === null || !name.trim()) return;
+    try {
+      const updated = await api.updateProject(project.id, { name: name.trim() });
+      setProjects((current) => current.map((item) => item.id === updated.id ? updated : item));
+      if (activeProjectRef.current?.id === updated.id) {
+        activeProjectRef.current = updated;
+        setActiveProject(updated);
+      }
+      showNotice(`Renamed project to ${updated.name}.`);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not rename project.");
+    }
+  }
+
+  async function handleDuplicateProject(project: Project) {
+    try {
+      const copy = await api.duplicateProject(project.id);
+      setProjects((current) => [copy, ...current.filter((item) => item.id !== copy.id)]);
+      showNotice(`Duplicated ${project.name} as ${copy.name}.`);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not duplicate project.");
+    }
+  }
+
+  async function handleDeleteProject(project: Project) {
+    const hasUnsaved = activeProjectRef.current?.id === project.id && dirtyRef.current.length > 0;
+    const prompt = hasUnsaved
+      ? `Delete ${project.name}? Its files and unsaved edits will be discarded.`
+      : `Delete ${project.name} and all of its files, build records, and artifacts?`;
+    if (!window.confirm(prompt)) return;
+    try {
+      if (activeProjectRef.current?.id === project.id) {
+        for (const timer of saveTimers.current.values()) window.clearTimeout(timer);
+        saveTimers.current.clear();
+        await Promise.allSettled(Array.from(inFlightSaves.current.values()));
+      }
+      await api.deleteProject(project.id);
+      setProjects((current) => current.filter((item) => item.id !== project.id));
+      if (activeProjectRef.current?.id === project.id) {
+        activeProjectRef.current = null;
+        setActiveProject(null);
+        replaceFiles(() => []);
+        dirtyRef.current = [];
+        setDirtyFileIds([]);
+        setActiveFileId("");
+        setOpenTabs([]);
+        setBuilds([]);
+        setActiveBuild(null);
+        setBuildLogs("");
+        buildSelectionRef.current = "";
+        setPage("dashboard");
+      }
+      showNotice(`Deleted project ${project.name}.`);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not delete project.");
+    }
+  }
+
   async function leaveWorkspace() {
     if (!await saveDirtyFiles()) {
       showNotice("Save or reload your unsaved files before leaving the workspace.");
@@ -383,6 +535,7 @@ function App() {
       showNotice("Save or reload your unsaved files before switching projects.");
       return;
     }
+    boardSdkRequest.current += 1;
     for (const timer of saveTimers.current.values()) window.clearTimeout(timer);
     saveTimers.current.clear();
     activeProjectRef.current = project;
@@ -400,7 +553,18 @@ function App() {
     setPage("workspace");
     setEnvironment(environmentLabels[project.environment]);
     setBoard("Board not selected");
-    await loadProjectFiles(project);
+    setSelectedBoardId("");
+    setSelectedSdkId("");
+    setSelectedProfileKey("");
+    setBoardOptions([]);
+    setSdkOptions([]);
+    setProjectBuildProfile(null);
+    setProfileError("");
+    buildSelectionRef.current = "";
+    setBuilds([]);
+    setActiveBuild(null);
+    setBuildLogs("");
+    await Promise.all([loadProjectFiles(project), loadBuildProfile(project), loadBuildHistory(project)]);
   }
 
   async function loadProjectFiles(project: Project) {
@@ -411,6 +575,94 @@ function App() {
       replaceFiles(() => metadata.map((file) => ({ ...file, language: languageForPath(file.path) })));
     } catch (error) {
       if (activeProjectRef.current?.id === project.id) setFileLoadError(error instanceof Error ? error.message : "Could not load project files.");
+    }
+  }
+
+  async function loadBuildProfile(project: Project) {
+    setProfileLoading(true);
+    setProfileError("");
+    try {
+      const [boards, saved] = await Promise.all([
+        api.listBoards(project.environment),
+        api.getProjectBuildProfile(project.id),
+      ]);
+      if (activeProjectRef.current?.id !== project.id) return;
+      setBoardOptions(boards);
+      setProjectBuildProfile(saved);
+      setSelectedBoardId(saved.board?.id ?? "");
+      setBoard(saved.board?.name ?? "Board not selected");
+      const sdks = await api.listSdks(project.environment, saved.board?.id);
+      if (activeProjectRef.current?.id !== project.id) return;
+      setSdkOptions(sdks);
+      setSelectedSdkId(saved.sdk?.id ?? "");
+      setSelectedProfileKey(saved.profile?.key ?? "");
+    } catch (error) {
+      if (activeProjectRef.current?.id === project.id) setProfileError(error instanceof Error ? error.message : "Could not load build profiles.");
+    } finally {
+      if (activeProjectRef.current?.id === project.id) setProfileLoading(false);
+    }
+  }
+
+  async function handleBoardSelection(boardId: string) {
+    setSelectedBoardId(boardId);
+    const boardOption = boardOptions.find((item) => item.id === boardId);
+    setBoard(boardOption?.name ?? "Board not selected");
+    setSelectedSdkId("");
+    setSelectedProfileKey("");
+    const project = activeProjectRef.current;
+    if (!project) {
+      setSdkOptions([]);
+      return;
+    }
+    const requestId = ++boardSdkRequest.current;
+    try {
+      const options = await api.listSdks(project.environment, boardId || undefined);
+      if (requestId !== boardSdkRequest.current || activeProjectRef.current?.id !== project.id) return;
+      setSdkOptions(options);
+      if (boardId && options.length) {
+        const savedSdk = projectBuildProfile?.board?.id === boardId ? projectBuildProfile.sdk?.id : undefined;
+        const nextSdk = options.find((item) => item.id === savedSdk) ?? options[0];
+        const savedProfile = projectBuildProfile?.board?.id === boardId && projectBuildProfile.sdk?.id === nextSdk.id
+          ? projectBuildProfile.profile?.key
+          : undefined;
+        setSelectedSdkId(nextSdk.id);
+        setSelectedProfileKey(savedProfile ?? nextSdk.build_profiles[0]?.key ?? "");
+      }
+    } catch (error) {
+      if (requestId === boardSdkRequest.current) showNotice(error instanceof Error ? error.message : "Could not load compatible SDKs.");
+    }
+  }
+
+  function handleSdkSelection(sdkId: string) {
+    setSelectedSdkId(sdkId);
+    const sdk = sdkOptions.find((item) => item.id === sdkId);
+    setSelectedProfileKey(sdk?.build_profiles[0]?.key ?? "");
+  }
+
+  async function applyBuildProfile() {
+    const project = activeProjectRef.current;
+    if (!project || !selectedBoardId || !selectedSdkId || !selectedProfileKey) return;
+    setProfileSaving(true);
+    setProfileError("");
+    try {
+      const saved = await api.setProjectBuildProfile(project.id, {
+        board_id: selectedBoardId,
+        sdk_id: selectedSdkId,
+        profile_key: selectedProfileKey,
+      });
+      setProjectBuildProfile(saved);
+      setSelectedBoardId(saved.board?.id ?? "");
+      setSelectedSdkId(saved.sdk?.id ?? "");
+      setSelectedProfileKey(saved.profile?.key ?? "");
+      setBoard(saved.board?.name ?? "Board not selected");
+      setProjects((current) => current.map((item) => item.id === project.id ? { ...item, board_id: saved.board?.id ?? null } : item));
+      showNotice("Build profile saved. Builds need a reviewed, digest-pinned cloud worker image before they can run.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not save the build profile.";
+      setProfileError(message);
+      showNotice(message);
+    } finally {
+      setProfileSaving(false);
     }
   }
 
@@ -563,6 +815,9 @@ function App() {
           error={projectError}
           onOpen={openProject}
           onCreate={handleCreateProject}
+          onRename={handleRenameProject}
+          onDuplicate={handleDuplicateProject}
+          onDelete={handleDeleteProject}
         />
       ) : (
         <>
@@ -577,10 +832,11 @@ function App() {
               <span className="command-separator" />
               <div className="board-picker">
                 <Cpu size={14} />
-                <select value={board} disabled aria-label="Target board" title="Board selection will be enabled with the board registry phase.">
-                  <option>Board not selected</option><option>ESP32 Dev Module</option><option>Raspberry Pi Pico</option><option>NUCLEO-F446RE</option><option>Arduino Uno R4 WiFi</option>
+                <select value={selectedBoardId} disabled={profileLoading} onChange={(event) => void handleBoardSelection(event.target.value)} aria-label="Target board" title="Choose a board supported by this project's environment.">
+                  <option value="">Select target board</option>
+                  {boardOptions.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}
                 </select>
-                <span className="board-ready pending-board"><span />BOARD NOT CONFIGURED</span>
+                <span className={`board-ready ${projectBuildProfile?.profile && !profileHasChanges ? "configured-board" : "pending-board"}`}><span />{profileLoading ? "LOADING PROFILES" : projectBuildProfile?.profile && !profileHasChanges ? "PROFILE SAVED" : selectedBoardId ? "UNSAVED PROFILE" : "SELECT BOARD"}</span>
               </div>
             </div>
             <div className="command-right">
@@ -645,21 +901,21 @@ function App() {
               <div className="panel-resizer" />
               <section className="bottom-panel">
                 <div className="panel-tabs">
-                  {["Problems", "Output", "Build Output", "Terminal", "Artifacts"].map((tab) => <button className={activePanel === tab ? "active" : ""} key={tab} onClick={() => setActivePanel(tab)}>{tab}{tab === "Problems" && <span className="problem-count">0</span>}</button>)}
+                  {["Problems", "Output", "Build Output", "Terminal", "Artifacts"].map((tab) => <button className={activePanel === tab ? "active" : ""} key={tab} onClick={() => setActivePanel(tab)}>{tab}{tab === "Problems" && <span className="problem-count">{compilerDiagnostics(buildLogs).length}</span>}</button>)}
                   <div className="panel-tab-spacer" />
                   <button className="panel-icon" title="Maximize panel"><PanelBottom size={14} /></button>
                   <button className="panel-icon" title="Close panel" onClick={() => showNotice("The bottom panel stays available for build history.")}><X size={14} /></button>
                 </div>
                 <div className="panel-content">
-                  {activePanel === "Build Output" ? <BuildOutput environment={environment} board={board} onBuild={requestBuild} /> : activePanel === "Terminal" ? <TerminalView /> : activePanel === "Artifacts" ? <ArtifactsView /> : <OutputView activePanel={activePanel} />}
+                  {activePanel === "Build Output" ? <BuildOutput environment={environment} board={board} build={activeBuild} logs={buildLogs} loading={buildLoading} submitting={buildSubmitting} onBuild={requestBuild} onDownload={(id) => void api.downloadArtifact(id).catch((error) => showNotice(error instanceof Error ? error.message : "Artifact download failed."))} /> : activePanel === "Terminal" ? <TerminalView /> : activePanel === "Artifacts" ? <ArtifactsView build={activeBuild} onDownload={(id) => void api.downloadArtifact(id).catch((error) => showNotice(error instanceof Error ? error.message : "Artifact download failed."))} /> : <OutputView activePanel={activePanel} logs={buildLogs} />}
                 </div>
               </section>
             </main>
 
             <aside className="inspector">
-              <div className="inspector-header"><span>DEVICE & BUILD</span><span className="preview-badge">PHASE 2</span><button onClick={() => showNotice("Board and SDK registries are part of the next setup phase.")}><SlidersHorizontal size={15} /></button></div>
+              <div className="inspector-header"><span>DEVICE & BUILD</span><span className="preview-badge">PHASE 3</span><button onClick={() => setInspectorTab("profile")}><SlidersHorizontal size={15} /></button></div>
               <div className="inspector-tabs"><button className={inspectorTab === "profile" ? "active" : ""} onClick={() => setInspectorTab("profile")}>Profile</button><button className={inspectorTab === "hardware" ? "active" : ""} onClick={() => setInspectorTab("hardware")}>Hardware</button><button className={inspectorTab === "builds" ? "active" : ""} onClick={() => setInspectorTab("builds")}>History</button></div>
-              {inspectorTab === "profile" ? <ProfilePanel environment={environment} board={board} /> : inspectorTab === "hardware" ? <HardwarePanel board={board} onConnect={() => showNotice("Web Serial flashing is not connected yet.")} /> : <HistoryPanel />}
+              {inspectorTab === "profile" ? <ProfilePanel environment={environment} boardOptions={boardOptions} sdkOptions={sdkOptions} selectedBoardId={selectedBoardId} selectedSdkId={selectedSdkId} selectedProfileKey={selectedProfileKey} selectedSdk={selectedSdk} selectedProfile={selectedBuildOption} savedProfile={projectBuildProfile} loading={profileLoading} saving={profileSaving} changed={profileHasChanges} error={profileError} onBoardChange={(id) => void handleBoardSelection(id)} onSdkChange={handleSdkSelection} onProfileChange={setSelectedProfileKey} onSave={() => void applyBuildProfile()} /> : inspectorTab === "hardware" ? <HardwarePanel board={board} boardDetails={boardOptions.find((item) => item.id === selectedBoardId) ?? null} onConnect={() => showNotice("Web Serial flashing is not connected yet.")} /> : <HistoryPanel builds={builds} selectedBuildId={activeBuild?.id ?? ""} loading={buildLoading} onSelect={(job) => void selectBuild(job)} />}
             </aside>
           </div>
           <footer className="statusbar"><div className="status-left"><span><GitBranch size={13} /> Project</span><span><CircleDot size={12} /> No build diagnostics</span><span><Activity size={13} /> {files.length} project file{files.length === 1 ? "" : "s"}</span></div><div className="status-right"><span>UTF-8</span><span>LF</span><span>{activeFile?.language.toUpperCase() ?? "TEXT"}</span><span><Bell size={13} /></span></div></footer>
@@ -695,12 +951,18 @@ function Dashboard({
   error,
   onOpen,
   onCreate,
+  onRename,
+  onDuplicate,
+  onDelete,
 }: {
   projects: Project[];
   loading: boolean;
   error: string;
   onOpen: (project: Project) => void;
   onCreate: (project: ProjectInput) => Promise<void>;
+  onRename: (project: Project) => void;
+  onDuplicate: (project: Project) => void;
+  onDelete: (project: Project) => void;
 }) {
   const [query, setQuery] = useState("");
   const [environmentFilter, setEnvironmentFilter] = useState<Environment | "all">("all");
@@ -727,14 +989,21 @@ function Dashboard({
     {loading ? <div className="dash-loading"><LoaderCircle size={17} /> Loading your projects…</div> : filteredProjects.length ? <div className="project-grid">
       {filteredProjects.map((project) => {
         const color = project.environment === "pico" || project.environment === "micropython" ? "purple" : project.environment === "stm32" ? "orange" : "blue";
-        return <button className="project-card" key={project.id} onClick={() => onOpen(project)}>
-          <div className="card-top"><div className={`board-avatar ${color}`}><Cpu size={19} /></div><span className="project-open-hint">OPEN PROJECT <ChevronRight size={13} /></span></div>
-          <h2>{project.name}</h2>
-          <p className="card-board"><Cpu size={13} />{project.board_id ? "Board configured" : "Board not selected"}</p>
-          <div className="card-rule" />
-          <div className="card-meta"><span className={`env-pill ${color}`}>{environmentLabels[project.environment]}</span><span>{relativeDate(project.updated_at)}</span></div>
-          <div className="card-status"><span className="status-dot" /> No builds yet <span>{project.language.toUpperCase()}</span></div>
-        </button>;
+        return <div className="project-card-wrap" key={project.id}>
+          <button className="project-card" onClick={() => onOpen(project)}>
+            <div className="card-top"><div className={`board-avatar ${color}`}><Cpu size={19} /></div></div>
+            <h2>{project.name}</h2>
+            <p className="card-board"><Cpu size={13} />{project.board_id ? "Board configured" : "Board not selected"}</p>
+            <div className="card-rule" />
+            <div className="card-meta"><span className={`env-pill ${color}`}>{environmentLabels[project.environment]}</span><span>{relativeDate(project.updated_at)}</span></div>
+            <div className="card-status"><span className="status-dot" /> No builds yet <span>{project.language.toUpperCase()}</span></div>
+          </button>
+          <details className="project-actions"><summary aria-label={`Project actions for ${project.name}`} title="Project actions"><MoreVertical size={15} /></summary><div className="project-action-menu">
+            <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); onRename(project); }}><Pencil size={13} /> Rename</button>
+            <button onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); onDuplicate(project); }}><Layers3 size={13} /> Duplicate</button>
+            <button className="danger" onClick={(event) => { event.currentTarget.closest("details")?.removeAttribute("open"); onDelete(project); }}><Trash2 size={13} /> Delete</button>
+          </div></details>
+        </div>;
       })}
     </div> : <div className="dash-empty">
       <div className="empty-project-icon"><FolderOpen size={21} /></div>
@@ -758,6 +1027,7 @@ function CreateProjectDialog({ onClose, onCreate }: { onClose: () => void; onCre
   const [description, setDescription] = useState("");
   const [environment, setEnvironment] = useState<Environment>("platformio");
   const [language, setLanguage] = useState("cpp");
+  const [template, setTemplate] = useState<"blank" | "starter">("starter");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
 
@@ -766,7 +1036,7 @@ function CreateProjectDialog({ onClose, onCreate }: { onClose: () => void; onCre
     setSaving(true);
     setError("");
     try {
-      await onCreate({ name, description: description.trim() || undefined, environment, language });
+      await onCreate({ name, description: description.trim() || undefined, environment, language, template });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Project could not be created.");
     } finally {
@@ -789,6 +1059,7 @@ function CreateProjectDialog({ onClose, onCreate }: { onClose: () => void; onCre
           }}>{Object.entries(environmentLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
           <label>Language<select value={language} onChange={(event) => setLanguage(event.target.value)}><option value="cpp">C++</option><option value="c">C</option><option value="python">Python</option></select></label>
         </div>
+        <label>Starting files<select value={template} onChange={(event) => setTemplate(event.target.value as "blank" | "starter")}><option value="starter">Environment starter files</option><option value="blank">Empty project</option></select></label>
         {error && <div className="form-error"><CircleAlert size={14} />{error}</div>}
         <div className="dialog-actions"><button className="cancel-button" type="button" onClick={onClose}>Cancel</button><button className="build-button" type="submit" disabled={saving || !name.trim()}>{saving ? <LoaderCircle size={14} className="spinning" /> : <Plus size={14} />}{saving ? "Creating…" : "Create project"}</button></div>
       </form>
@@ -851,31 +1122,119 @@ function AuthScreen({
   </main>;
 }
 
-function ProfilePanel({ environment, board }: { environment: string; board: string }) {
-  return <div className="inspector-body"><div className="panel-label">PROJECT CONFIGURATION</div><div className="device-card"><div className="device-icon"><Cpu size={20} /></div><div><strong>{board}</strong><small>{board === "Board not selected" ? "Choose a board in a later phase" : "Board profile selected"}</small></div><span className="pending-dot" /></div><div className="detail-row"><span>Environment</span><strong>{environment}</strong></div><div className="detail-row"><span>Framework</span><strong>Not configured</strong></div><div className="detail-row"><span>SDK version</span><strong className="mono">Not selected</strong></div><div className="detail-row"><span>Compiler</span><strong className="mono">Not assigned</strong></div><div className="detail-row"><span>Build profile</span><strong className="profile-name">Pending SDK registry</strong></div><div className="inspector-separator" /><div className="panel-label">BUILD SETTINGS</div><div className="config-pending">Build settings become available when SDK profiles are connected.</div><button className="manage-button" disabled title="Available in the SDK registry phase"><Settings2 size={14} /> SDK profiles <ChevronRight size={14} /></button><div className="profile-note"><ShieldCheck size={14} /><span>Cloud build workers are not connected yet</span></div></div>;
+function ProfilePanel({
+  environment,
+  boardOptions,
+  sdkOptions,
+  selectedBoardId,
+  selectedSdkId,
+  selectedProfileKey,
+  selectedSdk,
+  selectedProfile,
+  savedProfile,
+  loading,
+  saving,
+  changed,
+  error,
+  onBoardChange,
+  onSdkChange,
+  onProfileChange,
+  onSave,
+}: {
+  environment: string;
+  boardOptions: BoardOption[];
+  sdkOptions: Sdk[];
+  selectedBoardId: string;
+  selectedSdkId: string;
+  selectedProfileKey: string;
+  selectedSdk: Sdk | null;
+  selectedProfile: Sdk["build_profiles"][number] | null;
+  savedProfile: ProjectBuildProfile | null;
+  loading: boolean;
+  saving: boolean;
+  changed: boolean;
+  error: string;
+  onBoardChange: (value: string) => void;
+  onSdkChange: (value: string) => void;
+  onProfileChange: (value: string) => void;
+  onSave: () => void;
+}) {
+  const board = boardOptions.find((item) => item.id === selectedBoardId);
+  const savedTargetSelected = selectedBoardId === (savedProfile?.board?.id ?? "")
+    && (!selectedSdkId || selectedSdkId === savedProfile?.sdk?.id);
+  const activeSdk = selectedSdk ?? (savedTargetSelected ? savedProfile?.sdk ?? null : null);
+  const activeProfile = selectedProfile ?? (savedTargetSelected ? savedProfile?.profile ?? null : null);
+  return <div className="inspector-body">
+    <div className="panel-label">PROJECT CONFIGURATION</div>
+    <div className="device-card"><div className="device-icon"><Cpu size={20} /></div><div><strong>{board?.name ?? "No target board"}</strong><small>{board?.mcu ?? "Choose a board for this environment"}</small></div><span className={savedProfile?.profile && !changed ? "online-dot" : "pending-dot"} /></div>
+    <div className="detail-row"><span>Environment</span><strong>{environment}</strong></div>
+    <div className="detail-row"><span>SDK</span><strong>{activeSdk ? `${activeSdk.name} ${activeSdk.version}` : "Not selected"}</strong></div>
+    <div className="detail-row"><span>Framework</span><strong>{activeSdk?.framework ?? "Not selected"}</strong></div>
+    <div className="detail-row"><span>Compiler</span><strong className="mono">{activeSdk?.compiler_version ?? (activeSdk ? "Managed by selected SDK" : "Not assigned")}</strong></div>
+    <div className="detail-row"><span>Profile</span><strong className="profile-name">{activeProfile?.label ?? "Not selected"}</strong></div>
+    <div className="inspector-separator" />
+    <div className="panel-label">BUILD PROFILE</div>
+    <label className="profile-select"><span>Target board</span><select value={selectedBoardId} disabled={loading || saving} onChange={(event) => onBoardChange(event.target.value)}><option value="">Select a board</option>{boardOptions.map((item) => <option key={item.id} value={item.id}>{item.vendor} · {item.name}</option>)}</select></label>
+    <label className="profile-select"><span>SDK and version</span><select value={selectedSdkId} disabled={loading || saving || !selectedBoardId} onChange={(event) => onSdkChange(event.target.value)}><option value="">Select a compatible SDK</option>{sdkOptions.map((item) => <option key={item.id} value={item.id}>{item.name} {item.version} · {item.framework}</option>)}</select></label>
+    <label className="profile-select"><span>Build profile</span><select value={selectedProfileKey} disabled={loading || saving || !selectedSdk} onChange={(event) => onProfileChange(event.target.value)}><option value="">Select a profile</option>{selectedSdk?.build_profiles.map((item) => <option key={item.key} value={item.key}>{item.label}</option>)}</select></label>
+    {activeSdk && <div className="profile-dependencies"><span>Registered dependencies</span><strong>{activeSdk.required_dependencies.length ? activeSdk.required_dependencies.join(" · ") : "None listed"}</strong></div>}
+    {error && <div className="profile-error"><CircleAlert size={13} /><span>{error}</span></div>}
+    <button className="manage-button profile-save" disabled={loading || saving || !changed || !selectedBoardId || !selectedSdkId || !selectedProfileKey} onClick={onSave}>
+      {saving ? <LoaderCircle size={14} className="spinning" /> : <Settings2 size={14} />}{saving ? "Saving profile…" : changed ? "Save build profile" : "Profile saved"}<ChevronRight size={14} />
+    </button>
+    <div className={`profile-readiness ${activeProfile?.build_ready ? "ready" : "pending"}`}><span className="profile-readiness-dot" /><span>{activeProfile?.build_ready ? "Pinned toolchain image available" : "Toolchain image not pinned; cloud builds are not enabled"}</span></div>
+    <div className="profile-note"><ShieldCheck size={14} /><span>Project profile selection is saved in your project metadata.</span></div>
+  </div>;
 }
 
-function HardwarePanel({ board, onConnect }: { board: string; onConnect: () => void }) {
-  return <div className="inspector-body"><div className="panel-label">BOARD DETAILS</div><div className="hardware-card"><div className="board-illustration"><Cpu size={30} /><span className="pin pin-a" /><span className="pin pin-b" /><span className="pin pin-c" /></div><strong>{board}</strong><small>{board === "Board not selected" ? "No target board configured" : "Board target"}</small></div><div className="detail-row"><span>Microcontroller</span><strong>Not configured</strong></div><div className="detail-row"><span>Architecture</span><strong>Not configured</strong></div><div className="detail-row"><span>USB device</span><strong>No connection</strong></div><div className="inspector-separator" /><div className="device-connect"><span className="connect-icon"><Bolt size={17} /></span><div><strong>Browser flashing unavailable</strong><small>Web Serial support comes later</small></div><button onClick={onConnect}>Details</button></div><p className="muted-note">No USB device has been requested or accessed. Board-specific flashing is a later phase.</p></div>;
+function HardwarePanel({ board, boardDetails, onConnect }: { board: string; boardDetails: BoardOption | null; onConnect: () => void }) {
+  const architecture = boardDetails?.metadata_json.architecture;
+  const supportedEnvironments = boardDetails?.metadata_json.supported_environments;
+  return <div className="inspector-body"><div className="panel-label">BOARD DETAILS</div><div className="hardware-card"><div className="board-illustration"><Cpu size={30} /><span className="pin pin-a" /><span className="pin pin-b" /><span className="pin pin-c" /></div><strong>{board}</strong><small>{boardDetails ? `${boardDetails.vendor} · ${boardDetails.key}` : "No target board configured"}</small></div><div className="detail-row"><span>Microcontroller</span><strong>{boardDetails?.mcu ?? "Not configured"}</strong></div><div className="detail-row"><span>Architecture</span><strong>{typeof architecture === "string" ? architecture : "Not configured"}</strong></div><div className="detail-row"><span>Frameworks</span><strong>{Array.isArray(supportedEnvironments) ? supportedEnvironments.join(", ") : "Not configured"}</strong></div><div className="detail-row"><span>USB device</span><strong>No connection</strong></div><div className="inspector-separator" /><div className="device-connect"><span className="connect-icon"><Bolt size={17} /></span><div><strong>Browser flashing unavailable</strong><small>Web Serial support comes later</small></div><button onClick={onConnect}>Details</button></div><p className="muted-note">No USB device has been requested or accessed. Board-specific flashing is a later phase.</p></div>;
 }
 
-function HistoryPanel() {
-  return <div className="inspector-body"><div className="panel-label history-label">BUILD HISTORY</div><div className="history-empty"><History size={18} /><strong>No builds yet</strong><span>Cloud build jobs will appear here when workers are connected.</span></div></div>;
+function HistoryPanel({ builds, selectedBuildId, loading, onSelect }: { builds: BuildJob[]; selectedBuildId: string; loading: boolean; onSelect: (job: BuildJob) => void }) {
+  return <div className="inspector-body"><div className="panel-label history-label">BUILD HISTORY</div>{loading && builds.length === 0 ? <div className="history-empty"><LoaderCircle size={17} className="spinning" /><span>Loading builds…</span></div> : builds.length === 0 ? <div className="history-empty"><History size={18} /><strong>No builds yet</strong><span>Queued and completed cloud builds appear here.</span></div> : <div className="build-history-list">{builds.map((job) => <button key={job.id} className={`build-history-item ${selectedBuildId === job.id ? "selected" : ""}`} onClick={() => onSelect(job)}><span className={`build-state-dot ${job.status}`} /><span className="build-history-main"><strong>{job.sdk_name ?? job.environment} {job.sdk_version ?? ""}</strong><small>{job.board_name ?? job.project_name}</small></span><span className={`build-history-status ${job.status}`}>{job.status.replace("_", " ")}</span></button>)}</div>}</div>;
 }
 
-function BuildOutput({ environment, board, onBuild }: { environment: string; board: string; onBuild: () => void }) {
-  return <div className="build-output"><div className="build-status-line"><span className="build-empty-icon"><Activity size={12} /></span><strong>Build worker not connected</strong><span className="build-output-spacer" /><span className="build-chip">{environment}</span><span className="build-chip board-chip">{board}</span></div><div className="output-placeholder"><div className="terminal-mark"><TerminalSquare size={22} /></div><strong>No cloud build has run</strong><span>Connect an isolated worker to compile this project.</span><button onClick={onBuild}><Play size={12} fill="currentColor" /> Build unavailable</button></div></div>;
+function BuildOutput({ environment, board, build, logs, loading, submitting, onBuild, onDownload }: { environment: string; board: string; build: BuildJob | null; logs: string; loading: boolean; submitting: boolean; onBuild: () => void; onDownload: (artifactId: string) => void }) {
+  const status = build?.status ?? "idle";
+  const statusLabel = status === "idle" ? "No cloud build has run" : status === "succeeded" ? "Build succeeded" : status === "failed" ? "Build failed" : status === "timed_out" ? "Build timed out" : status === "cancelled" ? "Build cancelled" : status === "queued" ? "Build queued" : "Compilation running";
+  const statusIcon = status === "succeeded" ? <CircleCheck size={13} /> : status === "failed" || status === "timed_out" ? <CircleAlert size={13} /> : <Activity size={12} />;
+  const diagnostics = compilerDiagnostics(logs);
+  const errorCount = diagnostics.filter((item) => item.severity === "error").length;
+  const warningCount = diagnostics.filter((item) => item.severity === "warning").length;
+  return <div className="build-output" aria-live="polite">
+    <div className="build-status-line"><span className={`build-empty-icon ${status}`}>{statusIcon}</span><strong>{loading && !build ? "Loading build history…" : statusLabel}</strong><span className="build-output-spacer" /><span className="build-chip">{environment}</span><span className="build-chip board-chip">{board}</span></div>
+    {!build ? <div className="output-placeholder"><div className="terminal-mark"><TerminalSquare size={22} /></div><strong>{loading ? "Checking build history" : "No cloud build has run"}</strong><span>Save a compatible profile and use Build to request an isolated worker job.</span><button onClick={onBuild} disabled={loading || submitting}><Play size={12} fill="currentColor" />{submitting ? "Queueing…" : "Build project"}</button></div> : <div className="build-result">
+      <div className="build-result-heading"><div><strong>{build.project_name}</strong><span>Build ID <code>{build.id}</code></span></div><span className={`build-result-status ${build.status}`}>{build.status.replace("_", " ")}</span></div>
+      <div className="build-result-meta"><span>{build.sdk_name ?? build.environment} {build.sdk_version ?? ""}</span><span>{build.board_name ?? "Board not set"}</span><span>Queued {new Date(build.created_at).toLocaleString()}</span>{build.started_at && <span>Started {new Date(build.started_at).toLocaleString()}</span>}{build.finished_at && <span>Finished {new Date(build.finished_at).toLocaleString()}</span>}</div>
+      {build.error_summary && <div className="build-error-summary"><CircleAlert size={13} /><span>{build.error_summary}</span></div>}
+      {logs && <div className="build-diagnostics"><span className="diagnostic-errors">{errorCount} {errorCount === 1 ? "error" : "errors"}</span><span className="diagnostic-warnings">{warningCount} {warningCount === 1 ? "warning" : "warnings"}</span></div>}
+      {build.artifacts.length > 0 && <div className="build-artifact-list"><strong>Generated firmware</strong>{build.artifacts.map((artifact) => <button key={artifact.id} onClick={() => onDownload(artifact.id)}><ArrowDownToLine size={13} /><span>{artifact.name}</span><small>{artifact.artifact_type.toUpperCase()} · {Math.ceil(artifact.size_bytes / 1024)} KB</small></button>)}</div>}
+      <div className="build-log-heading"><strong>Compiler logs</strong><span>{logs ? `${logs.length.toLocaleString()} characters` : "Waiting for worker logs"}</span></div><pre className="build-log-content">{logs || (build.status === "queued" || build.status === "running" ? "Build logs are saved when the worker finishes.\n" : "No compiler output was recorded.")}</pre>
+    </div>}
+  </div>;
 }
 
 function TerminalView() {
   return <div className="terminal-view"><div className="terminal-line"><span className="terminal-prompt">$</span><span>cloud-firmware-studio <span className="terminal-comment"># workspace terminal preview</span></span></div><div className="terminal-line terminal-subdued">Server shell access is disabled. Build logs are shown in the Build Output panel.</div><div className="terminal-input"><span>›</span><i /></div></div>;
 }
 
-function ArtifactsView() {
-  return <div className="artifacts-empty"><ArrowDownToLine size={18} /><strong>No artifacts available</strong><span>Firmware downloads appear after a successful cloud build.</span></div>;
+function ArtifactsView({ build, onDownload }: { build: BuildJob | null; onDownload: (artifactId: string) => void }) {
+  return build?.artifacts.length ? <div className="artifacts-list"><div className="panel-label">BUILD {build.id.slice(0, 8)} · GENERATED ARTIFACTS</div>{build.artifacts.map((artifact) => <button className="artifact-row" key={artifact.id} onClick={() => onDownload(artifact.id)}><span className="artifact-type">{artifact.artifact_type.toUpperCase()}</span><span className="artifact-name"><strong>{artifact.name}</strong><small>{Math.ceil(artifact.size_bytes / 1024)} KB · SHA-256 {artifact.sha256.slice(0, 12)}…</small></span><ArrowDownToLine size={15} /></button>)}</div> : <div className="artifacts-empty"><ArrowDownToLine size={18} /><strong>No artifacts available</strong><span>Firmware downloads appear after a successful cloud build.</span></div>;
 }
-function OutputView({ activePanel }: { activePanel: string }) {
-  return <div className="output-message">{activePanel === "Problems" ? <><CircleCheck size={16} /><span>No problems have been reported in this local preview.</span></> : <><Activity size={16} /><span>Build output is retained with its build ID when the worker service is connected.</span></>}</div>;
+function compilerDiagnostics(logs: string): { severity: "error" | "warning"; text: string }[] {
+  return logs.split(/\r?\n/).flatMap((line) => {
+    const severity = /\berror\b/i.test(line) ? "error" : /\bwarning\b/i.test(line) ? "warning" : null;
+    return severity && line.trim() ? [{ severity, text: line.trim() }] : [];
+  });
+}
+
+function OutputView({ activePanel, logs }: { activePanel: string; logs: string }) {
+  if (activePanel !== "Problems") return <div className="output-message"><Activity size={16} /><span>Build output is retained with its build ID when the worker service is connected.</span></div>;
+  const diagnostics = compilerDiagnostics(logs);
+  return diagnostics.length ? <div className="problem-list">{diagnostics.map((item, index) => <div className={`problem-row ${item.severity}`} key={`${index}-${item.text}`}><CircleAlert size={13} /><span>{item.text}</span></div>)}</div> : <div className="output-message"><CircleCheck size={16} /><span>{logs ? "No compiler warning or error lines were found in these build logs." : "Build warnings and errors appear here after compiler logs are available."}</span></div>;
 }
 
 export default App;

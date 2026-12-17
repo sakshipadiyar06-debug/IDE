@@ -5,6 +5,8 @@ from typing import Protocol
 from uuid import UUID
 
 import httpx
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
 
 from app.config import get_settings
 
@@ -140,6 +142,67 @@ class SupabaseObjectStorage:
         self._raise_for_storage(response)
 
 
+class S3ObjectStorage:
+    """Private S3 objects using the AWS SDK credential chain (prefer an EC2 role)."""
+
+    def __init__(self, bucket: str, region: str, key_prefix: str) -> None:
+        if not bucket:
+            raise ObjectStorageError("S3_BUCKET is required for S3 storage")
+        self.bucket = bucket
+        self.key_prefix = key_prefix.strip("/")
+        try:
+            self.client = boto3.client("s3", region_name=region or None)
+        except BotoCoreError as exc:
+            raise ObjectStorageError("Could not configure the AWS S3 client") from exc
+
+    def _key(self, key: str) -> str:
+        project_id, object_id = _validate_key(key)
+        relative = f"{project_id}/{object_id}"
+        return f"{self.key_prefix}/{relative}" if self.key_prefix else relative
+
+    @staticmethod
+    def _translate_error(exc: ClientError, action: str) -> None:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        if action == "download" and code in {"NoSuchKey", "404", "NotFound"}:
+            raise ObjectNotFound("Stored object was not found") from exc
+        raise ObjectStorageError(f"S3 {action} request failed") from exc
+
+    def put(self, key: str, content: bytes) -> None:
+        try:
+            self.client.put_object(
+                Bucket=self.bucket,
+                Key=self._key(key),
+                Body=content,
+                ContentType="application/octet-stream",
+            )
+        except ClientError as exc:
+            self._translate_error(exc, "upload")
+        except BotoCoreError as exc:
+            raise ObjectStorageError("S3 is unavailable") from exc
+
+    def get(self, key: str) -> bytes:
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=self._key(key))
+            body = response["Body"]
+            try:
+                return body.read()
+            finally:
+                body.close()
+        except ClientError as exc:
+            self._translate_error(exc, "download")
+        except BotoCoreError as exc:
+            raise ObjectStorageError("S3 is unavailable") from exc
+        raise ObjectStorageError("S3 download returned no content")
+
+    def delete(self, key: str) -> None:
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=self._key(key))
+        except ClientError as exc:
+            self._translate_error(exc, "delete")
+        except BotoCoreError as exc:
+            raise ObjectStorageError("S3 is unavailable") from exc
+
+
 @lru_cache(maxsize=1)
 def get_object_storage() -> ObjectStorage:
     settings = get_settings()
@@ -151,5 +214,11 @@ def get_object_storage() -> ObjectStorage:
             project_url=settings.supabase_url,
             bucket=settings.supabase_storage_bucket,
             service_role_key=settings.supabase_service_role_key,
+        )
+    if backend == "s3":
+        return S3ObjectStorage(
+            bucket=settings.s3_bucket,
+            region=settings.aws_region,
+            key_prefix=settings.s3_key_prefix,
         )
     raise ObjectStorageError("Unsupported storage backend")

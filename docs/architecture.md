@@ -84,9 +84,9 @@ The ORM models in `backend/app/models/entities.py` define all ten initial domain
 
 ### Database choice
 
-The initial implementation uses PostgreSQL through Supabase for metadata and AWS S3 for file bytes. The normalized project/file tree, SDK-to-board compatibility, dependencies, build history, and artifact relationships are relational and benefit from constraints, joins, migrations, and local PostgreSQL parity. Supabase is an external managed database/auth provider with its own plan and limits; when AWS Cognito is integrated, use Cognito as the identity authority and Supabase PostgreSQL only as the metadata store. If eliminating the external database is a stronger requirement, use DynamoDB with a documented single-table access-pattern design (owner-project list, project tree, SDK/board lookup, job timeline, artifact lookup) and conditional writes; do not translate the relational schema table-for-table.
+The implementation uses PostgreSQL for metadata and supports a local volume, Supabase Storage, or AWS S3 for object bytes. The normalized project/file tree, SDK-to-board compatibility, dependencies, build history, and artifact relationships are relational and benefit from constraints, joins, migrations, and local PostgreSQL parity. Supabase is an external managed database/auth provider with its own plan and limits; when AWS Cognito is integrated, use Cognito as the identity authority and PostgreSQL as the metadata store. If eliminating the external database is a stronger requirement, use DynamoDB with a documented single-table access-pattern design (owner-project list, project tree, SDK/board lookup, job timeline, artifact lookup) and conditional writes; do not translate the relational schema table-for-table.
 
-File paths are normalized relative paths. The API rejects absolute paths, `..`, control characters, duplicate normalized paths, oversized uploads, and attempts to access a project not owned by the caller. Current local development stores file bytes in a persistent Docker volume; an optional adapter stores them in a private Supabase Storage bucket using a backend-only service role key. The planned AWS deployment moves those objects to private S3. The browser never receives object storage credentials. Future S3 download links must be short-lived and scoped to one authorized key and operation.
+File paths are normalized relative paths. The API rejects absolute paths, `..`, control characters, duplicate normalized paths, oversized uploads, and attempts to access a project not owned by the caller. Local development defaults to a persistent Docker volume; private Supabase Storage and private S3 adapters are optional backend configurations. The S3 adapter uses the AWS SDK credential chain and validates every object key against the project/object UUID format. The browser never receives object storage credentials. The API verifies ownership and SHA-256 before returning an artifact; any future presigned S3 URLs must be short-lived and scoped to one authorized object and operation.
 
 ### Environments and adapter contracts
 
@@ -111,24 +111,23 @@ Keep these storage classes separate. User source and project configuration live 
 
 ### Build state machine
 
-`queued -> running -> succeeded | failed | timed_out | cancelled`. Only a worker may move `queued` to `running` or terminal states. Updates are conditional on the current state and worker lease. API clients can request a cancellation but cannot set a successful result. Artifacts are immutable and are visible only after a successful job is finalized.
+`queued -> running -> succeeded | failed | timed_out`. The API creates a queued row after validating a saved SDK/profile and pinned image digest. The separate worker claims the oldest queued row with PostgreSQL `FOR UPDATE SKIP LOCKED`, then records the terminal result. On startup, it marks jobs left running beyond the build timeout as timed out and removes matching orphaned Docker containers and volumes. User cancellation and event streaming are not implemented yet. Artifacts are immutable and owner-checked after successful finalization.
 
 ### Compile workflow
 
-1. The browser sends a project ID and selected build profile to FastAPI with the user's authenticated session.
-2. FastAPI gets the owner ID from the verified session and selects the project with both its ID and owner ID. A project ID supplied by the browser never proves ownership.
-3. The API validates the environment, board/SDK compatibility, required files, and pinned dependency profile, then creates a `queued` build record.
-4. The API dispatches the build ID to the queue and returns it immediately; the request process never runs a compiler.
-5. An on-demand worker receives the job and makes an immutable source snapshot from private object storage.
-6. The compiler manager selects a registry-approved adapter and pinned toolchain image. The adapter validates the full project layout and creates fixed argument arrays for its tool.
-7. A non-root, resource-limited container compiles into a job-only scratch/output directory. Time, CPU, memory, process count, disk, and log size are bounded; user commands are not run by the API.
-8. The worker records status, duration, normalized logs, exit result, and checksums. It uploads final artifacts and build metadata to private object storage and PostgreSQL.
-9. The browser polls or subscribes to build events, displays the job status/logs, and requests an owner-authorized short-lived artifact download.
-10. Scratch files are removed whether the build succeeds, fails, times out, or is cancelled. Source files are never modified by the compiler.
+1. The browser sends a project ID using the authenticated web session. The API gets the owner ID from the verified session and loads the project using both its ID and owner ID.
+2. The API validates the saved environment, board/SDK compatibility, project layout, and digest-pinned image. The starter registry has no image digests yet, so build submission currently returns `409` before creating a job.
+3. For a ready profile, the API reads and verifies saved source revisions, creates an immutable ZIP snapshot in configured private object storage, and inserts a `queued` build row. The API process never runs a compiler.
+4. A separate cloud worker polls PostgreSQL and claims a queued row. This starter uses database polling rather than Redis or SQS; the AWS-hosted queue migration remains planned.
+5. The adapter plan uses fixed argument arrays and server-owned paths. The worker uses the exact image only if its SHA-256 digest is already cached; it does not download images in response to a user build.
+6. Docker creates a per-job named volume and non-root container. The container has no network, a read-only root filesystem, dropped capabilities, `no-new-privileges`, a 2 GiB memory cap, two CPU cores, 256 PIDs, a 256 MiB `/tmp`, and a 10-minute wall-clock limit. Source snapshots are limited to 20 MiB, individual artifacts to 50 MiB, and the saved log tail to 1 MiB.
+7. The worker stores the bounded log tail and artifact bytes in the configured private storage adapter, then commits status and checksums to PostgreSQL. The S3 adapter is available but AWS credentials, buckets, and worker infrastructure are not configured by the repository.
+8. The IDE polls job status every two seconds. It loads saved logs after the worker finishes and requests an owner-authorized artifact download, which the API integrity-checks before streaming.
+9. The worker removes per-job containers and volumes after completion or failure. Project files are never mounted directly and are not modified. Host-level disk quotas and EC2 deployment remain required before accepting untrusted builds.
 
 ### Flash & Run workflow
 
-Compile and flashing are separate operations. A board is not required for a cloud build.
+Compilation and flashing are separate operations. Compilation uses the saved target board/profile; USB access and flashing are not part of a cloud build.
 
 1. The user selects a completed build and presses Flash & Run. The browser verifies the build succeeded and that its board/profile matches the current project selection.
 2. The API returns a short-lived authorized download for the build's flashing manifest and required artifacts. The manifest carries checksums, protocol, address/offset, and board-specific reset requirements.
@@ -143,13 +142,13 @@ The browser keeps the primary IDE usable when hardware APIs are missing. Chrome 
 
 ### Required development tools and local installation
 
-For the current local app, install:
+For local IDE and API development, install:
 
-- [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) with Docker Compose. Compose runs the API, local PostgreSQL, and the reserved Redis service; no local compiler SDKs are needed for this phase.
+- [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) with Docker Compose. Compose runs the API, local PostgreSQL, and reserved Redis service; compiler SDKs are not installed on the development machine.
 - [Node.js LTS](https://nodejs.org/en/download/) with npm to run the React/Vite site. From the `frontend` directory run `npm install`, then `npm run dev`.
 - A Supabase project with email/password Auth enabled. Copy the project URL and publishable key into the root `.env` copied from `.env.example`. If using Supabase-hosted PostgreSQL instead of the local Compose database, add its Session Pooler URI to `SUPABASE_DATABASE_URL` in that ignored file. For cloud project-file storage, create a private bucket and configure the backend-only service role key; otherwise the local Compose volume is used.
 
-Start the local API/database from the project root with `docker compose up --build`. In a second PowerShell terminal run `Set-Location frontend`, `npm install`, and `npm run dev`. Open `http://localhost:5173`; FastAPI Swagger is at `http://localhost:8000/docs`. Python 3.12 is needed only when running FastAPI outside Docker. Compiler tools are installed in pinned worker images in a later phase, not on the user's browser or local development machine.
+Start the local API/database from the project root with `docker compose up --build`. In a second PowerShell terminal run `Set-Location frontend`, `npm install`, and `npm run dev`. Open `http://localhost:5173`; FastAPI Swagger is at `http://localhost:8000/docs`. Python 3.12 is needed only when running FastAPI outside Docker. A separate cloud worker host runs the worker process and its Docker Engine; the local IDE/API Compose stack does not compile firmware.
 
 ## 4. API surface
 
@@ -162,17 +161,18 @@ All routes are versioned under `/api/v1`. Endpoints marked **implemented** exist
 | `POST` | `/auth/refresh`, `/auth/logout` | Refresh cookie / session cookie | Rotate or revoke the browser session (**implemented**) |
 | `GET` | `/auth/me` | Cookie or bearer | Return the verified user subject/email (**implemented**) |
 | `GET/POST` | `/projects` | Cookie or bearer | List/create caller-owned projects (**implemented**) |
-| `GET/PATCH/DELETE` | `/projects/{project_id}` | Cookie or bearer | Read/update/delete a caller-owned project (GET **implemented**) |
+| `GET/PUT/DELETE` | `/projects/{project_id}` | Cookie or bearer | Read, rename/update description, or delete a caller-owned project (**implemented**) |
+| `POST` | `/projects/{project_id}/duplicate` | Cookie or bearer | Copy source files, dependencies, and saved profile without build history (**implemented**) |
 | `GET/POST` | `/projects/{project_id}/files` | Cookie or bearer | List files/create file or folder; implemented |
 | `GET/PUT/PATCH/DELETE` | `/projects/{project_id}/files/{file_id}` | Cookie or bearer | Read, autosave with `If-Match` SHA-256 revision, rename, or delete file/folder; implemented |
 | `POST/GET` | `/projects/{project_id}/versions` | Bearer | Create/list immutable snapshots |
-| `GET` | `/boards`, `/sdks` | Bearer/public-read | Supported board and SDK registry |
-| `PUT` | `/projects/{project_id}/sdk` | Bearer | Select board, SDK version, framework/config |
+| `GET` | `/boards?environment=...`, `/sdks?environment=...&board_id=...` | Cookie or bearer | List active boards/SDK versions and filter by registered compatibility; implemented |
+| `GET/PUT` | `/projects/{project_id}/sdk` | Cookie or bearer | Read/save a caller-owned project's compatible board, SDK version, and named profile; implemented |
 | `GET/POST/DELETE` | `/projects/{project_id}/dependencies` | Bearer | Manage pinned dependencies |
-| `POST` | `/projects/{project_id}/builds` | Bearer | Validate ownership/configuration and enqueue build |
-| `GET` | `/builds/{build_id}` | Bearer | Return status, bounded logs, and artifacts |
-| `GET` | `/builds/{build_id}/events` | Bearer | WebSocket or SSE status/log stream |
-| `GET` | `/artifacts/{artifact_id}/download` | Bearer | Authorize then issue short-lived download URL |
+| `POST/GET` | `/projects/{project_id}/builds` | Cookie or bearer | Snapshot source, enqueue, and list owner-scoped jobs; implemented |
+| `GET` | `/builds/{build_id}`, `/builds/{build_id}/logs` | Cookie or bearer | Return job status and bounded saved logs; implemented |
+| `GET` | `/artifacts/{artifact_id}/download` | Cookie or bearer | Check owner and SHA-256, then stream artifact; implemented |
+| `GET` | `/builds/{build_id}/events` | Bearer | WebSocket or SSE status/log stream; planned, the IDE currently polls status |
 | `POST` | `/extension/session/exchange` | One-time code | Redeem website-issued extension SSO code |
 | `POST` | `/projects/{project_id}/flash-sessions` | Bearer | Optional audit record; device flashing remains local |
 | `GET` | `/health/live`, `/health/ready` | Public/internal | Liveness and dependency readiness |
@@ -193,10 +193,10 @@ backend/
       routes/               auth and project endpoints
     models/                 normalized SQLAlchemy entities
     schemas/                request/response validation
-    services/               Supabase Auth and compiler manager
+    services/               Supabase Auth, catalog seeding, and saved profile resolution
     compiler/               fixed-argument adapter plans for six environments
-    storage/                planned object storage adapters
-    workers/                planned queue task entry points
+    storage/                local-volume, Supabase Storage, and S3 adapters
+    workers/                PostgreSQL-polling Docker worker and isolated build executor
 frontend/
   src/
     App.tsx                 existing dark Monaco IDE and authenticated project UI
@@ -212,12 +212,12 @@ docs/
 ## 6. Phased implementation plan
 
 1. **Backend foundation, database schema, authentication.** Create FastAPI structure, Supabase token verification, normalized models, health endpoints, local Compose environment, and HttpOnly-cookie web sessions. The current starter implements this slice.
-2. **Project management.** Add the full ownership-safe project lifecycle and board/SDK selection. The dashboard now lists, searches, filters, and creates owner-scoped projects through the API; rename, duplicate, delete, and board registry flows remain.
+2. **Project management.** The dashboard lists, searches, filters, creates, renames, duplicates, and deletes owner-scoped projects through the API. Board/SDK registry and saved profile flows are implemented separately.
 3. **File storage.** Add private object-storage adapter, safe hierarchical paths, autosave revisions, limits, delete/rename, and immutable snapshots. Never put source bodies in metadata rows.
-4. **SDK registry.** Seed vetted board and SDK catalog entries with pinned versions, build profiles, compiler versions, dependencies, image digests, output formats, and compatibility constraints. Reject unsupported combinations before queueing. The schema has these fields; catalog seed and management APIs are still required.
-5. **Compilation engine.** Adapter contracts and fixed-argument build-plan generation are present for Arduino CLI, PlatformIO, ESP-IDF, STM32, MicroPython/`mpy-cross`, and Pico/CMake. Add the worker-side runner that executes those plans only in bounded, non-root, network-restricted isolated containers. Persist full output with a bounded API tail.
-6. **Queue and artifacts.** Add Redis/Celery, durable job state transitions, leases/timeouts/cancellation, artifact checksums, private object storage, and SSE/WebSocket updates.
-7. **Web IDE and extension.** The existing dark React/TypeScript + Monaco IDE is preserved. Its dashboard uses authenticated project APIs; the editor still displays a starter tree until Phase 3 file storage connects it to persisted source. Connect board/SDK catalog, build panels, and artifacts next; then add the shared WebExtensions codebase for Chrome, Edge, and Firefox with browser-specific packaging and short-lived one-time SSO. Safari compatibility follows after the initial release.
+4. **SDK registry.** The local starter seeds versioned board and SDK entries for the six initial environments, exposes compatible catalog routes, and stores a selected board/SDK/profile per project. The compiler resolver builds a trusted adapter profile from that server-side mapping. Registry entries intentionally have no pinned worker image digests yet; review and register images before enabling compilation.
+5. **Build jobs and worker.** The owner-scoped API snapshots source, records queued jobs, lists history/logs, and streams verified artifacts. The worker polls PostgreSQL and runs digest-pinned images in network-disabled, bounded containers. The IDE polls status; logs are persisted when jobs finish. No cloud worker or toolchain image is provisioned.
+6. **Cloud queue and storage.** Migrate database polling to SQS or another durable queue, add short-lived download URLs, cancellation, streaming log events, retry/dead-letter handling, and S3 lifecycle policies.
+7. **Web IDE and extension.** The existing dark React/TypeScript + Monaco IDE, dashboard, saved project files, build status/history, logs, and artifact downloads use authenticated APIs. Add the shared WebExtensions codebase for Chrome, Edge, and Firefox with browser-specific packaging and short-lived one-time SSO. Safari compatibility follows after the initial release.
 8. **Firmware flashing.** Download an authorized artifact and flash through Web Serial/WebUSB on the user's device, with explicit permissions and board-specific protocols; offer a local agent only when needed.
 9. **AWS deployment and hardening.** First run locally; then integrate Cognito and S3; deploy lightweight FastAPI routes behind API Gateway and Lambda; deploy queue-driven Docker compiler workers on EC2 from ECR; connect the React IDE; package/test browser extensions; finally tune usage, retention, quotas, and scaling. Add Alembic migrations, rate limits, audit events, vulnerability scanning, backups/retention, observability, load/security tests, and production deployment documentation. Never put compilers or full builds in Lambda.
 
@@ -226,16 +226,16 @@ docs/
 - Verify signature, issuer, audience, expiry, and subject on every API request. Supabase passwords are never accepted by project services or written to logs.
 - Filter every project/file/build/artifact query by the authenticated owner. Add PostgreSQL row-level security as defense in depth for hosted deployments.
 - Apply content length limits and path normalization before storage. Store untrusted source as data; never shell-expand client fields.
-- Builds use pinned toolchain images and per-job workspaces. Do not mount the API filesystem, credentials, Docker socket, or other tenants' data into a runner.
+- Builds use pinned toolchain images and per-job workspaces. The cloud worker service needs Docker Engine access; never expose that socket to the API or any compiler container. Do not mount API credentials or other tenants' data into a runner.
 - Disable worker outbound networking by default. If dependency downloads are enabled later, use a vetted cache/proxy and strict allow-list.
-- Set queue concurrency, wall-clock timeouts, CPU/memory/PID quotas, disk limits, and log-size limits. Clean workspaces on every exit path.
+- Set queue concurrency, wall-clock timeouts, CPU/memory/PID quotas, disk limits, and log-size limits. The starter applies time/CPU/memory/PID/log/source/artifact caps, but its named Docker volume has no disk quota yet; add a host-level disk limit before public use.
 - Store artifacts in a private bucket, bind downloads to owner authorization, and expire short-lived signed URLs. Keep server encryption keys and service-role credentials out of the extension and frontend.
 - Add structured logs with request/job IDs; redact tokens, passwords, signed URLs, and source contents.
 - Use schema migrations in production. `create_all` is only a local development convenience.
 
 ## 8. Local development configuration
 
-`docker-compose.yml` starts PostgreSQL, Redis, and the API. The API uses a persistent `projectfiles` volume unless the optional private Supabase Storage adapter is configured. It does not yet consume Redis; Redis is present for the worker phase. The local prototype currently uses Supabase Auth with HttpOnly access/refresh cookies for the website; bearer tokens remain accepted for API clients. Vite proxies `/api` to FastAPI. The cloud target described above uses Cognito, API Gateway, Lambda, S3, SQS, EC2, ECR, and CloudWatch. AWS deployment has not been provisioned. See [`deployment.md`](deployment.md) for the staged migration, database comparison, budget controls, cost model, and service limits. Never store cloud credentials in the extension or frontend.
+`docker-compose.yml` starts PostgreSQL, Redis, and the API. The API uses a persistent `projectfiles` volume unless the optional private Supabase Storage adapter is configured. Redis is not used by the current database-polling worker. The local prototype currently uses Supabase Auth with HttpOnly access/refresh cookies for the website; bearer tokens remain accepted for API clients. Vite proxies `/api` to FastAPI. The worker must run separately on a cloud host with Docker Engine access and shared database/private-object-storage access; never mount the Docker socket into the API. The cloud target uses Cognito, API Gateway, Lambda, S3, SQS, EC2, ECR, and CloudWatch. AWS deployment has not been provisioned. See [`deployment.md`](deployment.md) for the staged migration, database comparison, budget controls, cost model, and service limits. Never store cloud credentials in the extension or frontend.
 
 ### Manual API verification
 

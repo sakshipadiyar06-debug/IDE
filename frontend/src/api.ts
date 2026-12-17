@@ -18,6 +18,7 @@ export type ProjectInput = {
   description?: string;
   environment: Environment;
   language: string;
+  template?: "blank" | "starter";
 };
 
 export type ProjectFile = {
@@ -32,6 +33,70 @@ export type ProjectFile = {
 };
 
 export type ProjectFileContent = ProjectFile & { content: string };
+
+export type Board = {
+  id: string;
+  key: string;
+  vendor: string;
+  name: string;
+  mcu: string;
+  metadata_json: Record<string, unknown>;
+};
+
+export type BuildProfileOption = {
+  key: string;
+  board_key: string;
+  label: string;
+  settings: Record<string, unknown>;
+  build_ready: boolean;
+};
+
+export type Sdk = {
+  id: string;
+  name: string;
+  version: string;
+  framework: string;
+  toolchain: string;
+  compiler_version: string | null;
+  toolchain_location: string | null;
+  required_dependencies: string[];
+  output_artifacts: string[];
+  build_profiles: BuildProfileOption[];
+  build_ready: boolean;
+};
+
+export type ProjectBuildProfile = {
+  project_id: string;
+  board: Board | null;
+  sdk: Sdk | null;
+  profile: BuildProfileOption | null;
+  configuration: Record<string, unknown>;
+};
+
+export type BuildArtifact = {
+  id: string;
+  name: string;
+  artifact_type: "bin" | "hex" | "elf" | "uf2" | "mpy";
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+};
+
+export type BuildJob = {
+  id: string;
+  project_id: string;
+  project_name: string;
+  board_name: string | null;
+  environment: string;
+  sdk_name: string | null;
+  sdk_version: string | null;
+  status: "queued" | "running" | "succeeded" | "failed" | "timed_out" | "cancelled";
+  error_summary: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  artifacts: BuildArtifact[];
+};
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -114,6 +179,18 @@ export const api = {
     body: JSON.stringify(project),
   }),
 
+  updateProject: (projectId: string, changes: { name?: string; description?: string | null }) => request<Project>(`/projects/${projectId}`, {
+    method: "PUT",
+    body: JSON.stringify(changes),
+  }),
+
+  duplicateProject: (projectId: string, name?: string) => request<Project>(`/projects/${projectId}/duplicate`, {
+    method: "POST",
+    body: JSON.stringify(name ? { name } : {}),
+  }),
+
+  deleteProject: (projectId: string) => request<void>(`/projects/${projectId}`, { method: "DELETE" }),
+
   listProjectFiles: (projectId: string) => request<ProjectFile[]>(`/projects/${projectId}/files`),
 
   getProjectFile: (projectId: string, fileId: string) => request<ProjectFileContent>(`/projects/${projectId}/files/${fileId}`),
@@ -135,6 +212,57 @@ export const api = {
   }),
 
   deleteProjectFile: (projectId: string, fileId: string) => request<void>(`/projects/${projectId}/files/${fileId}`, { method: "DELETE" }),
+
+  listBoards: (environment: Environment) => request<Board[]>(`/boards?environment=${encodeURIComponent(environment)}`),
+
+  listSdks: (environment: Environment, boardId?: string) => {
+    const query = new URLSearchParams({ environment });
+    if (boardId) query.set("board_id", boardId);
+    return request<Sdk[]>(`/sdks?${query.toString()}`);
+  },
+
+  getProjectBuildProfile: (projectId: string) => request<ProjectBuildProfile>(`/projects/${projectId}/sdk`),
+
+  setProjectBuildProfile: (projectId: string, profile: { board_id: string; sdk_id: string; profile_key: string }) => request<ProjectBuildProfile>(`/projects/${projectId}/sdk`, {
+    method: "PUT",
+    body: JSON.stringify(profile),
+  }),
+
+  submitBuild: (projectId: string) => request<BuildJob>(`/projects/${projectId}/builds`, { method: "POST" }),
+
+  listBuilds: (projectId: string) => request<BuildJob[]>(`/projects/${projectId}/builds`),
+
+  getBuild: (buildId: string) => request<BuildJob>(`/builds/${buildId}`),
+
+  getBuildLogs: (buildId: string) => request<{ build_id: string; logs: string }>(`/builds/${buildId}/logs`),
+
+  downloadArtifact: async (artifactId: string) => {
+    const path = `/artifacts/${artifactId}/download`;
+    const perform = () => fetch(`${API_BASE}${path}`, {
+      headers: { "X-Requested-With": "CloudFirmwareStudio" },
+      credentials: "include",
+    });
+    let response = await perform();
+    if (response.status === 401 && await refreshCookies()) response = await perform();
+    if (!response.ok) {
+      let message = `Artifact download failed (${response.status})`;
+      try {
+        const payload = await response.json() as { detail?: string; message?: string };
+        message = payload.detail || payload.message || message;
+      } catch {
+        // Keep the generic status when the server doesn't return JSON.
+      }
+      throw new ApiError(message, response.status);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    const filename = response.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+    anchor.download = filename ? decodeURIComponent(filename) : "firmware-artifact";
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
 };
 
 export async function restoreSession(): Promise<UserProfile> {

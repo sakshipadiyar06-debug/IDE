@@ -16,12 +16,19 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     storage_backend: str = "local"
     storage_root: str = "./.storage"
+    s3_bucket: str = ""
+    aws_region: str = ""
+    s3_key_prefix: str = "cloud-firmware-studio"
     supabase_storage_bucket: str = "project-files"
     supabase_service_role_key: str = ""
     auto_create_schema: bool = False
     max_project_name_length: int = Field(default=120, ge=1, le=120)
     max_project_file_bytes: int = Field(default=1_048_576, ge=1, le=10_485_760)
     max_project_files: int = Field(default=2000, ge=1, le=10000)
+    max_build_source_bytes: int = Field(default=20_971_520, ge=1_048_576, le=52_428_800)
+    max_build_artifact_bytes: int = Field(default=52_428_800, ge=1_048_576, le=209_715_200)
+    build_timeout_seconds: int = Field(default=600, ge=30, le=3600)
+    build_worker_poll_seconds: float = Field(default=2.0, ge=0.5, le=30.0)
 
     @property
     def auth_issuer(self) -> str:

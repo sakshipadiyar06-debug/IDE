@@ -8,14 +8,17 @@ from sqlalchemy.orm import Session
 
 from app.api.router import api_router
 from app.config import get_settings
-from app.database import engine, get_db
+from app.database import SessionLocal, engine, get_db
 from app.models import Base
+from app.services.catalog import seed_catalog
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     if get_settings().auto_create_schema:
         Base.metadata.create_all(bind=engine)
+        with SessionLocal() as db:
+            seed_catalog(db)
     yield
 
 
@@ -32,6 +35,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "If-Match", "X-Requested-With"],
+    expose_headers=["Content-Disposition"],
 )
 app.include_router(api_router)
 
