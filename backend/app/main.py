@@ -28,10 +28,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
-    allow_credentials=False,
+    allow_origins=[get_settings().frontend_origin],
+    allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Authorization", "Content-Type", "If-Match"],
+    allow_headers=["Authorization", "Content-Type", "If-Match", "X-Requested-With"],
 )
 app.include_router(api_router)
 

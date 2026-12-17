@@ -100,7 +100,7 @@ Compilation is always cloud-side. Flashing is a separate operation initiated by 
 
 ## Current implementation status
 
-The starter currently runs a local FastAPI API and PostgreSQL, validates Supabase JWTs, and has adapter interfaces that generate fixed-argument plans. The Supabase Free project is created and the local Auth URL/publishable key are configured, but the application database connection still needs the password-backed pooler URI in local `.env`. The React IDE is preview data. Cognito, API Gateway/Lambda deployment, S3 storage, SQS workers, EC2 Docker execution, ECR images, CloudWatch wiring, browser extension packages, and flashing are **not yet implemented or provisioned**. Follow the phases above; do not treat the design as a running cloud service.
+The starter includes the FastAPI/PostgreSQL foundation, Supabase JWT verification, HttpOnly cookie sessions, an authenticated project dashboard and create/list/read APIs, plus fixed-argument adapter plan interfaces. Local database and Supabase credentials are supplied through the ignored `.env`; this repository does not contain those credentials. The existing dark Monaco workspace is preserved, but its files remain sample editor content until the file storage phase. Cognito, API Gateway/Lambda deployment, S3 storage, SQS workers, EC2 Docker execution, ECR images, CloudWatch wiring, browser extension packages, and flashing are **not yet implemented or provisioned**. Follow the phases above; do not treat the design as a running cloud service.
 
 ## Official pricing references
 

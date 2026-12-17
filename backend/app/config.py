@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     supabase_url: str = ""
     supabase_anon_key: str = ""
     supabase_jwt_secret: str = ""
+    frontend_origin: str = "http://localhost:5173"
     database_url: str = "postgresql+psycopg://firmware:firmware@localhost:5432/firmware"
     redis_url: str = "redis://localhost:6379/0"
     auto_create_schema: bool = False
@@ -23,6 +24,10 @@ class Settings(BaseSettings):
     @property
     def auth_jwks_url(self) -> str:
         return f"{self.auth_issuer}/.well-known/jwks.json" if self.auth_issuer else ""
+
+    @property
+    def secure_cookies(self) -> bool:
+        return self.app_env.lower() in {"production", "prod"}
 
 
 @lru_cache

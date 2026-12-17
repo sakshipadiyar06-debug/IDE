@@ -113,17 +113,56 @@ Keep these storage classes separate. User source and project configuration live 
 
 `queued -> running -> succeeded | failed | timed_out | cancelled`. Only a worker may move `queued` to `running` or terminal states. Updates are conditional on the current state and worker lease. API clients can request a cancellation but cannot set a successful result. Artifacts are immutable and are visible only after a successful job is finalized.
 
+### Compile workflow
+
+1. The browser sends a project ID and selected build profile to FastAPI with the user's authenticated session.
+2. FastAPI gets the owner ID from the verified session and selects the project with both its ID and owner ID. A project ID supplied by the browser never proves ownership.
+3. The API validates the environment, board/SDK compatibility, required files, and pinned dependency profile, then creates a `queued` build record.
+4. The API dispatches the build ID to the queue and returns it immediately; the request process never runs a compiler.
+5. An on-demand worker receives the job and makes an immutable source snapshot from private object storage.
+6. The compiler manager selects a registry-approved adapter and pinned toolchain image. The adapter validates the full project layout and creates fixed argument arrays for its tool.
+7. A non-root, resource-limited container compiles into a job-only scratch/output directory. Time, CPU, memory, process count, disk, and log size are bounded; user commands are not run by the API.
+8. The worker records status, duration, normalized logs, exit result, and checksums. It uploads final artifacts and build metadata to private object storage and PostgreSQL.
+9. The browser polls or subscribes to build events, displays the job status/logs, and requests an owner-authorized short-lived artifact download.
+10. Scratch files are removed whether the build succeeds, fails, times out, or is cancelled. Source files are never modified by the compiler.
+
+### Flash & Run workflow
+
+Compile and flashing are separate operations. A board is not required for a cloud build.
+
+1. The user selects a completed build and presses Flash & Run. The browser verifies the build succeeded and that its board/profile matches the current project selection.
+2. The API returns a short-lived authorized download for the build's flashing manifest and required artifacts. The manifest carries checksums, protocol, address/offset, and board-specific reset requirements.
+3. The browser downloads the artifacts to browser memory and checks hashes before requesting hardware access.
+4. After an explicit user gesture, the browser requests a device through Web Serial or WebUSB. No device access occurs on page load or on the cloud backend.
+5. A board-family flasher interprets the manifest. ESP32 manifests may include bootloader, partition table, and application images at distinct offsets; RP2040 may use a UF2 bootloader; STM32 and Arduino need their compatible bootloader/protocol profile.
+6. The UI reports progress and a truthful result. It resets the board only when the selected protocol supports it.
+7. The serial monitor is a separate session with explicit port selection, baud rate, start/stop, disconnect handling, and clear output.
+8. MicroPython source transfer is its own operation for a board already running MicroPython. Optional `mpy-cross` bytecode creation and customized MicroPython firmware builds are separate build profiles.
+
+The browser keeps the primary IDE usable when hardware APIs are missing. Chrome and Edge can use Web Serial on supported secure origins; Firefox's website, editor, project API, builds, and downloads remain available without native Web Serial. WebUSB support also depends on browser, operating system, and board. Safari is a later target. Where direct flashing is unsupported, an optional local flashing agent can provide a documented fallback; it is not required for website use.
+
+### Required development tools and local installation
+
+For the current Phase 1 local app, install:
+
+- [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) with Docker Compose. Compose runs the API, local PostgreSQL, and the reserved Redis service; no local compiler SDKs are needed for this phase.
+- [Node.js LTS](https://nodejs.org/en/download/) with npm to run the React/Vite site. From the `frontend` directory run `npm install`, then `npm run dev`.
+- A Supabase project with email/password Auth enabled. Copy the project URL and publishable key into the root `.env` copied from `.env.example`. If using Supabase-hosted PostgreSQL instead of the local Compose database, add its Session Pooler URI to `SUPABASE_DATABASE_URL` in that ignored file.
+
+Start the local API/database from the project root with `docker compose up --build`. In a second PowerShell terminal run `Set-Location frontend`, `npm install`, and `npm run dev`. Open `http://localhost:5173`; FastAPI Swagger is at `http://localhost:8000/docs`. Python 3.12 is needed only when running FastAPI outside Docker. Compiler tools are installed in pinned worker images in a later phase, not on the user's browser or local development machine.
+
 ## 4. API surface
 
 All routes are versioned under `/api/v1`. Endpoints marked **implemented** exist in the starter API. The others are design contracts for later phases.
 
 | Method | Route | Auth | Purpose |
 | --- | --- | --- | --- |
-| `POST` | `/auth/signup` | Public | Forward account signup to Supabase Auth (**implemented**) |
-| `POST` | `/auth/token` | Public | Exchange password for Supabase session (**implemented**) |
-| `GET` | `/auth/me` | Bearer | Return the verified user subject/email (**implemented**) |
-| `GET/POST` | `/projects` | Bearer | List/create caller-owned projects (**implemented**) |
-| `GET/PATCH/DELETE` | `/projects/{project_id}` | Bearer | Read/update/delete a caller-owned project (GET **implemented**) |
+| `POST` | `/auth/signup` | Public | Forward signup; set session cookies when confirmation settings return a session (**implemented**) |
+| `POST` | `/auth/token` | Public | Exchange password for an HttpOnly cookie session (**implemented**) |
+| `POST` | `/auth/refresh`, `/auth/logout` | Refresh cookie / session cookie | Rotate or revoke the browser session (**implemented**) |
+| `GET` | `/auth/me` | Cookie or bearer | Return the verified user subject/email (**implemented**) |
+| `GET/POST` | `/projects` | Cookie or bearer | List/create caller-owned projects (**implemented**) |
+| `GET/PATCH/DELETE` | `/projects/{project_id}` | Cookie or bearer | Read/update/delete a caller-owned project (GET **implemented**) |
 | `GET/POST` | `/projects/{project_id}/files` | Bearer | List files/create file or folder metadata; bytes in object storage |
 | `GET/PUT/DELETE` | `/projects/{project_id}/files/{file_id}` | Bearer | Read, autosave with revision/ETag, or delete a file |
 | `POST/GET` | `/projects/{project_id}/versions` | Bearer | Create/list immutable snapshots |
@@ -149,15 +188,21 @@ backend/
     config.py               typed environment configuration
     database.py             SQLAlchemy engine/session
     api/
-      dependencies.py       bearer principal and DB session dependencies
+      dependencies.py       cookie/bearer principal and DB session dependencies
       router.py             API version router
       routes/               auth and project endpoints
     models/                 normalized SQLAlchemy entities
     schemas/                request/response validation
-    services/               Supabase auth adapter and project logic
+    services/               Supabase Auth and compiler manager
+    compiler/               fixed-argument adapter plans for six environments
     storage/                planned object storage adapters
-    compiler/               planned toolchain/build interfaces
     workers/                planned queue task entry points
+frontend/
+  src/
+    App.tsx                 existing dark Monaco IDE and authenticated project UI
+    api.ts                  cookie-authenticated API client
+    styles.css              IDE, dashboard, auth, and project creation styles
+  vite.config.ts            local FastAPI proxy
 docker/
   runners/                  planned pinned, hardened toolchain images
 docs/
@@ -166,13 +211,13 @@ docs/
 
 ## 6. Phased implementation plan
 
-1. **Backend foundation, database schema, authentication.** Create FastAPI structure, Supabase token verification, normalized models, health endpoints, and local Compose environment. Current starter implements this slice.
-2. **Project management.** Add ownership-safe project lifecycle and board/SDK selection. Basic create/list/read project APIs are included to validate ownership in context.
+1. **Backend foundation, database schema, authentication.** Create FastAPI structure, Supabase token verification, normalized models, health endpoints, local Compose environment, and HttpOnly-cookie web sessions. The current starter implements this slice.
+2. **Project management.** Add the full ownership-safe project lifecycle and board/SDK selection. The dashboard now lists, searches, filters, and creates owner-scoped projects through the API; rename, duplicate, delete, and board registry flows remain.
 3. **File storage.** Add private object-storage adapter, safe hierarchical paths, autosave revisions, limits, delete/rename, and immutable snapshots. Never put source bodies in metadata rows.
 4. **SDK registry.** Seed vetted board and SDK catalog entries with pinned versions, build profiles, compiler versions, dependencies, image digests, output formats, and compatibility constraints. Reject unsupported combinations before queueing. The schema has these fields; catalog seed and management APIs are still required.
 5. **Compilation engine.** Adapter contracts and fixed-argument build-plan generation are present for Arduino CLI, PlatformIO, ESP-IDF, STM32, MicroPython/`mpy-cross`, and Pico/CMake. Add the worker-side runner that executes those plans only in bounded, non-root, network-restricted isolated containers. Persist full output with a bounded API tail.
 6. **Queue and artifacts.** Add Redis/Celery, durable job state transitions, leases/timeouts/cancellation, artifact checksums, private object storage, and SSE/WebSocket updates.
-7. **Web IDE and extension.** A dark React/TypeScript + Monaco workspace preview is present. Connect it to authenticated API-backed project/file state, board/SDK catalog, build panels, and artifacts; then add the shared WebExtensions codebase for Chrome, Edge, and Firefox with browser-specific packaging and short-lived one-time SSO. Safari compatibility follows after the initial release.
+7. **Web IDE and extension.** The existing dark React/TypeScript + Monaco IDE is preserved. Its dashboard uses authenticated project APIs; the editor still displays a starter tree until Phase 3 file storage connects it to persisted source. Connect board/SDK catalog, build panels, and artifacts next; then add the shared WebExtensions codebase for Chrome, Edge, and Firefox with browser-specific packaging and short-lived one-time SSO. Safari compatibility follows after the initial release.
 8. **Firmware flashing.** Download an authorized artifact and flash through Web Serial/WebUSB on the user's device, with explicit permissions and board-specific protocols; offer a local agent only when needed.
 9. **AWS deployment and hardening.** First run locally; then integrate Cognito and S3; deploy lightweight FastAPI routes behind API Gateway and Lambda; deploy queue-driven Docker compiler workers on EC2 from ECR; connect the React IDE; package/test browser extensions; finally tune usage, retention, quotas, and scaling. Add Alembic migrations, rate limits, audit events, vulnerability scanning, backups/retention, observability, load/security tests, and production deployment documentation. Never put compilers or full builds in Lambda.
 
@@ -190,14 +235,14 @@ docs/
 
 ## 8. Local development configuration
 
-`docker-compose.yml` starts PostgreSQL, Redis, and the API. The initial API does not yet consume Redis; Redis is present for the next worker phase. The local prototype currently uses Supabase Auth; the cloud target described above uses Cognito, API Gateway, Lambda, S3, SQS, EC2, ECR, and CloudWatch. AWS deployment has not been provisioned. See [`deployment.md`](deployment.md) for the staged migration, database comparison, budget controls, cost model, and service limits. Never store cloud credentials in the extension or frontend.
+`docker-compose.yml` starts PostgreSQL, Redis, and the API. The initial API does not yet consume Redis; Redis is present for the worker phase. The local prototype currently uses Supabase Auth with HttpOnly access/refresh cookies for the website; bearer tokens remain accepted for API clients. Vite proxies `/api` to FastAPI. The cloud target described above uses Cognito, API Gateway, Lambda, S3, SQS, EC2, ECR, and CloudWatch. AWS deployment has not been provisioned. See [`deployment.md`](deployment.md) for the staged migration, database comparison, budget controls, cost model, and service limits. Never store cloud credentials in the extension or frontend.
 
 ### Manual API verification
 
-1. Create a user through `POST /api/v1/auth/signup` or Supabase's dashboard.
-2. Call `POST /api/v1/auth/token` with the account email/password.
-3. Copy `access_token` from the response and call `GET /api/v1/auth/me` with `Authorization: Bearer <token>`.
-4. Call `POST /api/v1/projects`, then `GET /api/v1/projects` and `GET /api/v1/projects/{id}`.
-5. Repeat project listing with a second account; it must not return the first account's projects. Try the first project's ID using the second token; the API should return `404`.
+1. Copy `.env.example` to `.env`, configure `SUPABASE_URL` and `SUPABASE_ANON_KEY`, then start Compose and Vite as described in the root README.
+2. Create an account from the website. Supabase may require email confirmation according to its Auth settings.
+3. Sign in from the website. The backend sets HttpOnly access/refresh cookies; JavaScript does not receive the tokens. `GET /api/v1/auth/me` confirms the current account.
+4. Create a project from the dashboard. Confirm it appears in the project list after reload; `POST /api/v1/projects`, `GET /api/v1/projects`, and `GET /api/v1/projects/{id}` are also documented in Swagger.
+5. Use a second account and confirm its list is separate. Requesting the first project's ID while signed in as the second account should return `404`.
 
-These are manual smoke-check instructions; automated unit, integration, and adversarial isolation tests are part of Phase 9.
+Bearer access tokens from the Supabase Auth response can still be used with Swagger's Authorize control for direct API work. Automated unit, integration, and adversarial isolation tests remain future work.
