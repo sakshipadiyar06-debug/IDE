@@ -86,7 +86,7 @@ The ORM models in `backend/app/models/entities.py` define all ten initial domain
 
 The initial implementation uses PostgreSQL through Supabase for metadata and AWS S3 for file bytes. The normalized project/file tree, SDK-to-board compatibility, dependencies, build history, and artifact relationships are relational and benefit from constraints, joins, migrations, and local PostgreSQL parity. Supabase is an external managed database/auth provider with its own plan and limits; when AWS Cognito is integrated, use Cognito as the identity authority and Supabase PostgreSQL only as the metadata store. If eliminating the external database is a stronger requirement, use DynamoDB with a documented single-table access-pattern design (owner-project list, project tree, SDK/board lookup, job timeline, artifact lookup) and conditional writes; do not translate the relational schema table-for-table.
 
-File paths are normalized relative paths. The API rejects absolute paths, `..`, control characters, duplicate normalized paths, oversized uploads, and attempts to access a project not owned by the caller. Object storage buckets are private. Presigned URLs are short-lived and scoped to a single key and operation.
+File paths are normalized relative paths. The API rejects absolute paths, `..`, control characters, duplicate normalized paths, oversized uploads, and attempts to access a project not owned by the caller. Current local development stores file bytes in a persistent Docker volume; an optional adapter stores them in a private Supabase Storage bucket using a backend-only service role key. The planned AWS deployment moves those objects to private S3. The browser never receives object storage credentials. Future S3 download links must be short-lived and scoped to one authorized key and operation.
 
 ### Environments and adapter contracts
 
@@ -143,11 +143,11 @@ The browser keeps the primary IDE usable when hardware APIs are missing. Chrome 
 
 ### Required development tools and local installation
 
-For the current Phase 1 local app, install:
+For the current local app, install:
 
 - [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) with Docker Compose. Compose runs the API, local PostgreSQL, and the reserved Redis service; no local compiler SDKs are needed for this phase.
 - [Node.js LTS](https://nodejs.org/en/download/) with npm to run the React/Vite site. From the `frontend` directory run `npm install`, then `npm run dev`.
-- A Supabase project with email/password Auth enabled. Copy the project URL and publishable key into the root `.env` copied from `.env.example`. If using Supabase-hosted PostgreSQL instead of the local Compose database, add its Session Pooler URI to `SUPABASE_DATABASE_URL` in that ignored file.
+- A Supabase project with email/password Auth enabled. Copy the project URL and publishable key into the root `.env` copied from `.env.example`. If using Supabase-hosted PostgreSQL instead of the local Compose database, add its Session Pooler URI to `SUPABASE_DATABASE_URL` in that ignored file. For cloud project-file storage, create a private bucket and configure the backend-only service role key; otherwise the local Compose volume is used.
 
 Start the local API/database from the project root with `docker compose up --build`. In a second PowerShell terminal run `Set-Location frontend`, `npm install`, and `npm run dev`. Open `http://localhost:5173`; FastAPI Swagger is at `http://localhost:8000/docs`. Python 3.12 is needed only when running FastAPI outside Docker. Compiler tools are installed in pinned worker images in a later phase, not on the user's browser or local development machine.
 
@@ -163,8 +163,8 @@ All routes are versioned under `/api/v1`. Endpoints marked **implemented** exist
 | `GET` | `/auth/me` | Cookie or bearer | Return the verified user subject/email (**implemented**) |
 | `GET/POST` | `/projects` | Cookie or bearer | List/create caller-owned projects (**implemented**) |
 | `GET/PATCH/DELETE` | `/projects/{project_id}` | Cookie or bearer | Read/update/delete a caller-owned project (GET **implemented**) |
-| `GET/POST` | `/projects/{project_id}/files` | Bearer | List files/create file or folder metadata; bytes in object storage |
-| `GET/PUT/DELETE` | `/projects/{project_id}/files/{file_id}` | Bearer | Read, autosave with revision/ETag, or delete a file |
+| `GET/POST` | `/projects/{project_id}/files` | Cookie or bearer | List files/create file or folder; implemented |
+| `GET/PUT/PATCH/DELETE` | `/projects/{project_id}/files/{file_id}` | Cookie or bearer | Read, autosave with `If-Match` SHA-256 revision, rename, or delete file/folder; implemented |
 | `POST/GET` | `/projects/{project_id}/versions` | Bearer | Create/list immutable snapshots |
 | `GET` | `/boards`, `/sdks` | Bearer/public-read | Supported board and SDK registry |
 | `PUT` | `/projects/{project_id}/sdk` | Bearer | Select board, SDK version, framework/config |
@@ -235,7 +235,7 @@ docs/
 
 ## 8. Local development configuration
 
-`docker-compose.yml` starts PostgreSQL, Redis, and the API. The initial API does not yet consume Redis; Redis is present for the worker phase. The local prototype currently uses Supabase Auth with HttpOnly access/refresh cookies for the website; bearer tokens remain accepted for API clients. Vite proxies `/api` to FastAPI. The cloud target described above uses Cognito, API Gateway, Lambda, S3, SQS, EC2, ECR, and CloudWatch. AWS deployment has not been provisioned. See [`deployment.md`](deployment.md) for the staged migration, database comparison, budget controls, cost model, and service limits. Never store cloud credentials in the extension or frontend.
+`docker-compose.yml` starts PostgreSQL, Redis, and the API. The API uses a persistent `projectfiles` volume unless the optional private Supabase Storage adapter is configured. It does not yet consume Redis; Redis is present for the worker phase. The local prototype currently uses Supabase Auth with HttpOnly access/refresh cookies for the website; bearer tokens remain accepted for API clients. Vite proxies `/api` to FastAPI. The cloud target described above uses Cognito, API Gateway, Lambda, S3, SQS, EC2, ECR, and CloudWatch. AWS deployment has not been provisioned. See [`deployment.md`](deployment.md) for the staged migration, database comparison, budget controls, cost model, and service limits. Never store cloud credentials in the extension or frontend.
 
 ### Manual API verification
 

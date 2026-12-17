@@ -33,6 +33,8 @@ A dedicated Supabase Free project named `cloud-firmware-studio` has been created
 
 The Supabase dashboard showed a healthy project and an IPv4 session-pooler connection at `aws-1-eu-west-1.pooler.supabase.com:5432`, database `postgres`, user `postgres.xsirhbzaslveklcubvtt`. In Supabase, open **Connect → Direct → Session pooler** and copy its URI. In the local `.env`, set `SUPABASE_DATABASE_URL` to the URI converted to SQLAlchemy's `postgresql+psycopg://` scheme, replace `[YOUR-DATABASE-PASSWORD]` privately, URL-encode special password characters, and append `?sslmode=require`. Do not commit `.env` or share the password in chat. The Compose API uses this value when set; when blank, it uses the local Compose PostgreSQL service. `AUTO_CREATE_SCHEMA=true` creates the starter tables on API startup for this development-only setup; production should use migrations and a least-privilege database role.
 
+Project source storage remains local by default: `STORAGE_BACKEND=local` writes under Compose's persistent `projectfiles` volume and does not use AWS or Supabase object storage. To store source files in Supabase, first create a private Storage bucket named `project-files` (or set `SUPABASE_STORAGE_BUCKET`), then set `STORAGE_BACKEND=supabase` and `SUPABASE_SERVICE_ROLE_KEY` in the ignored backend `.env`. The service role key is backend-only and must never be exposed to the browser. Supabase Storage use is subject to the project's current plan limits; this adapter does not imply that S3 or AWS has been connected.
+
 ## Database comparison and recommendation
 
 | Concern | DynamoDB (AWS-native) | PostgreSQL through Supabase + S3 |
@@ -100,7 +102,7 @@ Compilation is always cloud-side. Flashing is a separate operation initiated by 
 
 ## Current implementation status
 
-The starter includes the FastAPI/PostgreSQL foundation, Supabase JWT verification, HttpOnly cookie sessions, an authenticated project dashboard and create/list/read APIs, plus fixed-argument adapter plan interfaces. Local database and Supabase credentials are supplied through the ignored `.env`; this repository does not contain those credentials. The existing dark Monaco workspace is preserved, but its files remain sample editor content until the file storage phase. Cognito, API Gateway/Lambda deployment, S3 storage, SQS workers, EC2 Docker execution, ECR images, CloudWatch wiring, browser extension packages, and flashing are **not yet implemented or provisioned**. Follow the phases above; do not treat the design as a running cloud service.
+The local starter includes Supabase JWT verification and HttpOnly cookie sessions, an authenticated project dashboard, owner-scoped hierarchical file/folder APIs, Monaco file operations, debounced autosave with revision checks, and local-volume plus optional private Supabase Storage adapters. Local database and Supabase credentials are supplied through the ignored `.env`; this repository does not contain those credentials. Local source storage is not AWS S3. Cognito, API Gateway/Lambda deployment, S3 storage, SQS workers, EC2 Docker execution, ECR images, CloudWatch wiring, browser extension packages, cloud builds, artifact downloads, and flashing are **not yet implemented or provisioned**. Follow the phases above; do not treat the design as a running cloud service.
 
 ## Official pricing references
 

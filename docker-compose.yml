@@ -33,13 +33,22 @@ services:
       SUPABASE_URL: ${SUPABASE_URL:-}
       SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
       SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      STORAGE_ROOT: /data/project-files
+      SUPABASE_STORAGE_BUCKET: ${SUPABASE_STORAGE_BUCKET:-project-files}
+      MAX_PROJECT_NAME_LENGTH: ${MAX_PROJECT_NAME_LENGTH:-120}
+      MAX_PROJECT_FILE_BYTES: ${MAX_PROJECT_FILE_BYTES:-1048576}
+      MAX_PROJECT_FILES: ${MAX_PROJECT_FILES:-2000}
       DATABASE_URL: ${SUPABASE_DATABASE_URL:-postgresql+psycopg://firmware:firmware@db:5432/firmware}
       REDIS_URL: redis://redis:6379/0
       AUTO_CREATE_SCHEMA: "true"
       APP_ENV: development
     ports:
       - "8000:8000"
+    volumes:
+      - projectfiles:/data/project-files
     depends_on:
       db:
         condition: service_healthy
@@ -49,3 +58,4 @@ services:
 volumes:
   pgdata:
   redisdata:
+  projectfiles:

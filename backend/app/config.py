@@ -14,8 +14,14 @@ class Settings(BaseSettings):
     frontend_origin: str = "http://localhost:5173"
     database_url: str = "postgresql+psycopg://firmware:firmware@localhost:5432/firmware"
     redis_url: str = "redis://localhost:6379/0"
+    storage_backend: str = "local"
+    storage_root: str = "./.storage"
+    supabase_storage_bucket: str = "project-files"
+    supabase_service_role_key: str = ""
     auto_create_schema: bool = False
     max_project_name_length: int = Field(default=120, ge=1, le=120)
+    max_project_file_bytes: int = Field(default=1_048_576, ge=1, le=10_485_760)
+    max_project_files: int = Field(default=2000, ge=1, le=10000)
 
     @property
     def auth_issuer(self) -> str:

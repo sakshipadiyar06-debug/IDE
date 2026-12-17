@@ -20,6 +20,19 @@ export type ProjectInput = {
   language: string;
 };
 
+export type ProjectFile = {
+  id: string;
+  path: string;
+  name: string;
+  is_directory: boolean;
+  size_bytes: number;
+  sha256: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ProjectFileContent = ProjectFile & { content: string };
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -100,6 +113,28 @@ export const api = {
     method: "POST",
     body: JSON.stringify(project),
   }),
+
+  listProjectFiles: (projectId: string) => request<ProjectFile[]>(`/projects/${projectId}/files`),
+
+  getProjectFile: (projectId: string, fileId: string) => request<ProjectFileContent>(`/projects/${projectId}/files/${fileId}`),
+
+  createProjectFile: (projectId: string, file: { path: string; is_directory: boolean; content?: string }) => request<ProjectFile>(`/projects/${projectId}/files`, {
+    method: "POST",
+    body: JSON.stringify(file),
+  }),
+
+  updateProjectFile: (projectId: string, fileId: string, content: string, revision: string) => request<ProjectFileContent>(`/projects/${projectId}/files/${fileId}`, {
+    method: "PUT",
+    headers: { "If-Match": `"${revision}"` },
+    body: JSON.stringify({ content }),
+  }),
+
+  renameProjectFile: (projectId: string, fileId: string, path: string) => request<ProjectFile>(`/projects/${projectId}/files/${fileId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ path }),
+  }),
+
+  deleteProjectFile: (projectId: string, fileId: string) => request<void>(`/projects/${projectId}/files/${fileId}`, { method: "DELETE" }),
 };
 
 export async function restoreSession(): Promise<UserProfile> {
