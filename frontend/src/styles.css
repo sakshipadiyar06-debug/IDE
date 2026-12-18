@@ -39,3 +39,36 @@
 /* Build summaries and compiler diagnostics. */
 .build-diagnostics{display:flex;gap:8px;font:8px var(--mono)}.diagnostic-errors{color:#f58b83}.diagnostic-warnings{color:#e3bd70}.problem-list{height:100%;overflow:auto;padding:5px 9px}.problem-row{display:flex;align-items:flex-start;gap:7px;padding:5px 3px;border-bottom:1px solid #202832;color:#aab5c0;font:8px/1.45 var(--mono)}.problem-row svg{flex:none;margin-top:1px}.problem-row.error svg{color:#f85149}.problem-row.warning svg{color:#d5ad5d}.problem-row span{overflow-wrap:anywhere}
 .project-card-wrap{position:relative;min-width:0}.project-card{width:100%;height:100%}.project-actions{position:absolute;top:22px;right:16px;z-index:3}.project-actions summary{list-style:none;display:grid;place-items:center;width:25px;height:25px;border:1px solid transparent;border-radius:4px;color:#85919c;cursor:pointer}.project-actions summary::-webkit-details-marker{display:none}.project-actions summary:hover,.project-actions[open] summary{background:#202a35;border-color:#354452;color:#d9e4ee}.project-action-menu{position:absolute;top:28px;right:0;width:132px;padding:4px;border:1px solid #3a4653;border-radius:5px;background:#1c232c;box-shadow:0 8px 22px #0009}.project-action-menu button{display:flex;align-items:center;gap:7px;width:100%;padding:7px 8px;border-radius:3px;text-align:left;color:#c0cad4;font-size:9px}.project-action-menu button:hover{background:#29333e}.project-action-menu button.danger{color:#f38b82}
+
+/* Phase 5: Serial Monitor, Search Overlay results, Cancel Build, and Flash Manifest panel. */
+.serial-live-dot{display:inline-block;width:6px;height:6px;margin-left:6px;border-radius:50%;background:#3fb950;box-shadow:0 0 6px #3fb95099}
+.serial-monitor{display:flex;flex-direction:column;height:100%;padding:8px 12px;gap:6px;min-height:0}
+.serial-toolbar{display:flex;align-items:center;gap:8px;flex:none;flex-wrap:wrap}
+.serial-connect-btn{display:flex;align-items:center;gap:5px;height:24px;padding:0 9px;border:1px solid #35536b;border-radius:4px;background:#162635;color:#9ed0ff;font-size:8px;font-weight:600}
+.serial-connect-btn.connected{border-color:#2ea043;background:#14281b;color:#7ee787}
+.serial-connect-btn:disabled{opacity:.45;cursor:not-allowed}
+.serial-toolbar select{height:24px;padding:0 6px;border:1px solid #303b47;border-radius:4px;background:#0d1117;color:#c9d1d9;font:8px var(--mono)}
+.serial-clear-btn,.build-cancel-btn{height:24px;padding:0 8px;border:1px solid #303b47;border-radius:4px;color:#aeb9c5;font-size:8px}
+.serial-clear-btn:hover,.build-cancel-btn:hover{background:#212832;color:#e6edf3}
+.build-cancel-btn{border-color:#663b3b;color:#f58b83}
+.serial-status{margin-left:auto;color:#7e8b98;font:8px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.serial-compat-banner{display:flex;align-items:center;gap:6px;padding:5px 8px;border:1px solid #5c4b23;border-radius:4px;background:#251f12;color:#e3bd70;font-size:8px;line-height:1.4}
+.serial-compat-banner svg{flex:none}
+.serial-output{flex:1;min-height:48px;overflow:auto;margin:0;padding:7px 9px;border:1px solid #242d37;border-radius:4px;background:#090d13;color:#c9d6e2;white-space:pre-wrap;overflow-wrap:anywhere;font:9px/1.45 var(--mono)}
+.serial-send-row{display:flex;align-items:center;gap:7px;flex:none}
+.serial-send-row input{flex:1;height:25px;padding:0 8px;border:1px solid #303b47;border-radius:4px;background:#0d1117;color:#e6edf3;font:9px var(--mono);outline:none}
+.serial-send-row input:focus{border-color:#58a6ff}
+.serial-send-row button{display:flex;align-items:center;gap:5px;height:25px;padding:0 9px;border:1px solid #2ea043;border-radius:4px;background:#238636;color:#fff;font-size:8px;font-weight:600}
+.serial-send-row button:disabled{opacity:.45;cursor:not-allowed}
+.serial-nl-toggle{display:flex;align-items:center;gap:4px;color:#8b949e;font:8px var(--mono);cursor:pointer}
+.connect-icon.connected{background:#14281b;color:#3fb950}
+.flash-plan{margin-top:10px;padding:8px;border:1px solid #2d3844;border-radius:5px;background:#11171f;display:grid;gap:6px}
+.flash-file-row{display:flex;align-items:center;gap:7px;width:100%;padding:5px 6px;border:1px solid #28333f;border-radius:4px;background:#161d26;text-align:left;color:#c9d1d9}
+.flash-file-row:hover{background:#1e2733}
+.flash-file-row span{display:grid;gap:2px;min-width:0}
+.flash-file-row strong{font-size:8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.flash-file-row small{font:7px var(--mono);color:#7ee787}
+.flash-cli-hint{margin:0;padding:6px 7px;border:1px solid #252f3a;border-radius:4px;background:#0a0e14;color:#9fcfff;font:7px/1.45 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.search-results{display:grid;gap:2px;margin-top:5px;max-height:280px;overflow:auto}
+.search-result-row{display:flex;align-items:center;gap:8px;width:100%;padding:7px 9px;border-radius:4px;text-align:left;color:#c9d1d9;font:9px var(--mono)}
+.search-result-row:hover{background:#26303d;color:#fff}

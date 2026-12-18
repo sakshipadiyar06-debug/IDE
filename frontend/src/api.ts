@@ -98,6 +98,40 @@ export type BuildJob = {
   artifacts: BuildArtifact[];
 };
 
+export type BuildLogs = { build_id: string; logs: string };
+
+export type FlashImageEntry = {
+  artifact_id: string;
+  name: string;
+  artifact_type: "bin" | "hex" | "elf" | "uf2" | "mpy";
+  role: string;
+  offset: string | null;
+  size_bytes: number;
+  sha256: string;
+  download_path: string;
+};
+
+export type FlashManifest = {
+  build_id: string;
+  project_id: string;
+  environment: string;
+  board_key: string;
+  board_name: string;
+  mcu: string;
+  architecture: string;
+  sdk_name: string | null;
+  sdk_version: string | null;
+  protocol: string;
+  transport: string;
+  flash_mode: string;
+  requires_existing_firmware: boolean;
+  reset_strategy: string;
+  recommended_baud: number;
+  browser_driver_status: string;
+  images: FlashImageEntry[];
+  warnings: string[];
+};
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
@@ -234,7 +268,32 @@ export const api = {
 
   getBuild: (buildId: string) => request<BuildJob>(`/builds/${buildId}`),
 
-  getBuildLogs: (buildId: string) => request<{ build_id: string; logs: string }>(`/builds/${buildId}/logs`),
+  getBuildLogs: (buildId: string) => request<BuildLogs>(`/builds/${buildId}/logs`),
+
+  cancelBuild: (buildId: string) => request<BuildJob>(`/builds/${buildId}/cancel`, { method: "POST" }),
+
+  getFlashManifest: (buildId: string) => request<FlashManifest>(`/builds/${buildId}/flash-manifest`),
+
+  fetchArtifactBytes: async (artifactId: string): Promise<ArrayBuffer> => {
+    const path = `/artifacts/${artifactId}/download`;
+    const perform = () => fetch(`${API_BASE}${path}`, {
+      headers: { "X-Requested-With": "CloudFirmwareStudio" },
+      credentials: "include",
+    });
+    let response = await perform();
+    if (response.status === 401 && await refreshCookies()) response = await perform();
+    if (!response.ok) {
+      let message = `Artifact download failed (${response.status})`;
+      try {
+        const payload = await response.json() as { detail?: string; message?: string };
+        message = payload.detail || payload.message || message;
+      } catch {
+        // Keep the generic status when the server doesn't return JSON.
+      }
+      throw new ApiError(message, response.status);
+    }
+    return response.arrayBuffer();
+  },
 
   downloadArtifact: async (artifactId: string) => {
     const path = `/artifacts/${artifactId}/download`;

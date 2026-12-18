@@ -209,9 +209,6 @@ def seed_project_template(db: Session, project: Project, template: str, storage:
     max_files = get_settings().max_project_files
     if len(files) > max_files:
         raise ValueError("Starter template exceeds the configured project file limit")
-
-    if len(files) > max_files:
-        raise ValueError("Starter template exceeds the configured project file limit")
     created_keys: list[str] = []
     directories: dict[str, ProjectFile] = {}
     try:

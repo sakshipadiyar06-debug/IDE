@@ -122,6 +122,23 @@ def _safe_source_tar(archive_bytes: bytes, max_bytes: int) -> bytes:
     return output.getvalue()
 
 
+def _matches_artifact_glob(relative: str, pattern: str) -> bool:
+    """Match POSIX globs where '**/' also matches zero directory segments."""
+    if fnmatch.fnmatchcase(relative, pattern):
+        return True
+    if "/**/" in pattern:
+        collapsed = pattern.replace("/**/", "/")
+        if fnmatch.fnmatchcase(relative, collapsed):
+            return True
+    regex = "^" + re.escape(pattern)
+    regex = regex.replace(r"/\*\*/", r"(?:/|/.+/)")
+    regex = regex.replace(r"\*\*", r".*")
+    regex = regex.replace(r"\*", r"[^/]*")
+    regex = regex.replace(r"\?", r"[^/]")
+    regex += "$"
+    return re.match(regex, relative) is not None
+
+
 class DockerBuildExecutor:
     """Run trusted argv plans in a network-disabled, per-build Docker container."""
 
@@ -188,7 +205,7 @@ class DockerBuildExecutor:
             suffix = PurePosixPath(relative).suffix.lower()
             if suffix not in ARTIFACT_EXTENSIONS or suffix.lstrip(".") not in allowed_types:
                 continue
-            if any(fnmatch.fnmatchcase(relative, pattern) for pattern in allowed_globs):
+            if any(_matches_artifact_glob(relative, pattern) for pattern in allowed_globs):
                 candidates.append(path)
                 if len(candidates) > 128:
                     raise BuildExecutionError("Build produced too many firmware artifacts")

@@ -4,26 +4,34 @@ import {
   Activity, ArrowDownToLine, Bell, Bolt, BookOpen, Braces,
   ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleDot, Cpu,
   FileCode2, FilePlus2, Folder, FolderOpen, FolderPlus, GitBranch,
-  History, Layers3, LoaderCircle, LogOut, MoreVertical, PanelBottom, Play, Plus, Search, Settings2,
-  ShieldCheck, SlidersHorizontal, TerminalSquare, Trash2, Pencil, X,
+  History, Layers3, LoaderCircle, LogOut, MoreVertical, PanelBottom, Play, Plug, Plus, Search, Send, Settings2,
+  ShieldCheck, SlidersHorizontal, TerminalSquare, Trash2, Pencil, Unplug, X,
 } from "lucide-react";
 import { ApiError, api, restoreSession, type Board as BoardOption, type BuildJob, type Environment, type Project, type ProjectBuildProfile, type ProjectFile, type ProjectInput, type Sdk, type UserProfile } from "./api";
+import { detectHardwareCapabilities, type HardwareCapabilities } from "./hardware/browserSupport";
+import { prepareVerifiedFlashPayload, type FlashPreparationResult } from "./hardware/flashManager";
+import { COMMON_BAUD_RATES, WebSerialSession, type SerialPortInfoSummary } from "./hardware/serialManager";
 
 type EditorFile = ProjectFile & { content?: string; language: string };
 type FileDialogMode = "file" | "folder" | "rename";
 type SaveState = "saved" | "unsaved" | "saving" | "error" | "conflict";
 
 function languageForPath(path: string): string {
-  const extension = path.split(".").pop()?.toLowerCase() ?? "";
-  if (["c"].includes(extension)) return "c";
-  if (["cpp", "cc", "cxx", "h", "hpp", "ino", "s", "S"].includes(extension)) return "cpp";
-  if (["py"].includes(extension)) return "python";
+  const filename = path.split("/").pop() ?? path;
+  const loweredName = filename.toLowerCase();
+  if (loweredName === "makefile" || loweredName.endsWith(".mk")) return "makefile";
+  if (loweredName === "cmakelists.txt" || loweredName.endsWith(".cmake")) return "cmake";
+  const extension = loweredName.includes(".") ? loweredName.split(".").pop() ?? "" : "";
+  if (extension === "c") return "c";
+  if (["cpp", "cc", "cxx", "h", "hpp", "ino"].includes(extension)) return "cpp";
+  if (["s", "asm"].includes(extension)) return "plaintext";
+  if (extension === "py") return "python";
   if (["md", "markdown"].includes(extension)) return "markdown";
   if (["ini", "cfg", "config", "toml"].includes(extension)) return "ini";
-  if (["json"].includes(extension)) return "json";
+  if (extension === "json") return "json";
   if (["yml", "yaml"].includes(extension)) return "yaml";
-  if (["cmake"].includes(extension) || path.endsWith("CMakeLists.txt")) return "cmake";
-  if (["xml"].includes(extension)) return "xml";
+  if (extension === "xml") return "xml";
+  if (["ld", "txt"].includes(extension)) return "plaintext";
   return "plaintext";
 }
 
@@ -102,6 +110,18 @@ function App() {
   const [profileError, setProfileError] = useState("");
   const [notice, setNotice] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [hardwareCaps] = useState<HardwareCapabilities>(() => detectHardwareCapabilities());
+  const [serialConnected, setSerialConnected] = useState(false);
+  const [serialPortInfo, setSerialPortInfo] = useState<SerialPortInfoSummary | null>(null);
+  const [serialBaudRate, setSerialBaudRate] = useState<number>(115200);
+  const [serialOutput, setSerialOutput] = useState("");
+  const [serialStatusText, setSerialStatusText] = useState("Not connected");
+  const [flashPreparing, setFlashPreparing] = useState(false);
+  const [flashResult, setFlashResult] = useState<FlashPreparationResult | null>(null);
+  const [flashError, setFlashError] = useState("");
+  const serialSessionRef = useRef<WebSerialSession | null>(null);
+  const noticeTimerRef = useRef<number | undefined>(undefined);
   const filesRef = useRef<EditorFile[]>([]);
   const dirtyRef = useRef<string[]>([]);
   const activeProjectRef = useRef<Project | null>(null);
@@ -138,7 +158,31 @@ function App() {
   useEffect(() => () => {
     for (const timer of saveTimers.current.values()) window.clearTimeout(timer);
     saveTimers.current.clear();
+    if (noticeTimerRef.current !== undefined) window.clearTimeout(noticeTimerRef.current);
+    void serialSessionRef.current?.disconnect();
   }, []);
+
+  useEffect(() => {
+    if (page !== "workspace") return;
+    function onKeyDown(event: KeyboardEvent) {
+      const mod = event.ctrlKey || event.metaKey;
+      if (!mod) return;
+      const key = event.key.toLowerCase();
+      if (key === "s") {
+        event.preventDefault();
+        if (activeFileId) void saveFile(activeFileId, true);
+      } else if (key === "b") {
+        event.preventDefault();
+        void requestBuild();
+      } else if (key === "p" || key === "k") {
+        event.preventDefault();
+        setSearchQuery("");
+        setSearchOpen((open) => !open);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [page, activeFileId]);
 
   useEffect(() => {
     let mounted = true;
@@ -314,7 +358,88 @@ function App() {
 
   function showNotice(message: string) {
     setNotice(message);
-    window.setTimeout(() => setNotice(""), 3600);
+    if (noticeTimerRef.current !== undefined) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = undefined;
+      setNotice("");
+    }, 3600);
+  }
+
+  function getSerialSession(): WebSerialSession {
+    if (!serialSessionRef.current) serialSessionRef.current = new WebSerialSession();
+    return serialSessionRef.current;
+  }
+
+  function serialCallbacks() {
+    return {
+      onData: (chunk: string) => {
+        setSerialOutput((current) => {
+          const next = current + chunk;
+          return next.length > 200_000 ? next.slice(-200_000) : next;
+        });
+      },
+      onStatus: (connected: boolean, info: SerialPortInfoSummary | null, message?: string) => {
+        setSerialConnected(connected);
+        setSerialPortInfo(info);
+        setSerialStatusText(message || (connected ? info?.label || "Connected" : "Not connected"));
+      },
+      onError: (message: string) => {
+        setSerialStatusText(message);
+        showNotice(message);
+      },
+    };
+  }
+
+  async function toggleSerialConnection() {
+    const session = getSerialSession();
+    if (session.isConnected) {
+      await session.disconnect(serialCallbacks(), "Disconnected by user.");
+      return;
+    }
+    setActivePanel("Serial Monitor");
+    await session.connect(serialBaudRate, serialCallbacks());
+  }
+
+  async function sendSerialLine(text: string, appendNewline: boolean) {
+    try {
+      await getSerialSession().send(appendNewline ? `${text}\r\n` : text);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not send serial data.");
+    }
+  }
+
+  async function handleCancelBuild(buildId: string) {
+    try {
+      const updated = await api.cancelBuild(buildId);
+      setBuilds((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setActiveBuild((current) => current?.id === updated.id ? updated : current);
+      showNotice(`Build ${updated.id.slice(0, 8)} cancelled.`);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : "Could not cancel this build.");
+    }
+  }
+
+  async function handleFlashRun() {
+    setInspectorTab("hardware");
+    setFlashError("");
+    if (!activeBuild || activeBuild.status !== "succeeded") {
+      const msg = "Compile the project successfully before running Flash & Run.";
+      setFlashError(msg);
+      showNotice(msg);
+      return;
+    }
+    setFlashPreparing(true);
+    try {
+      const result = await prepareVerifiedFlashPayload(activeBuild.id, (status) => setSerialStatusText(status));
+      setFlashResult(result);
+      showNotice(`Verified ${result.verifiedFiles.length} firmware file(s) against SHA-256 checksums.`);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Could not prepare firmware for flashing.";
+      setFlashError(msg);
+      showNotice(msg);
+    } finally {
+      setFlashPreparing(false);
+    }
   }
 
   async function requestBuild() {
@@ -564,6 +689,8 @@ function App() {
     setBuilds([]);
     setActiveBuild(null);
     setBuildLogs("");
+    setFlashResult(null);
+    setFlashError("");
     await Promise.all([loadProjectFiles(project), loadBuildProfile(project), loadBuildHistory(project)]);
   }
 
@@ -844,7 +971,7 @@ function App() {
                 {activeSaveState === "conflict" ? <CircleAlert size={14} /> : activeSaveState === "saving" ? <LoaderCircle size={14} className="spinning" /> : <Braces size={14} />}
                 {activeSaveState === "conflict" ? "Reload" : activeSaveState === "saving" ? "Saving" : "Save"}
               </button>
-              <button className="toolbar-button flash-button" onClick={() => showNotice("Connect a board in the browser to use Web Serial in a later phase.")}><Bolt size={14} /> Flash</button>
+              <button className="toolbar-button flash-button" disabled={flashPreparing} onClick={() => void handleFlashRun()} title="Verify build artifacts and prepare board flashing"><Bolt size={14} /> {flashPreparing ? "Verifying…" : "Flash & Run"}</button>
               <button className="build-button" onClick={requestBuild}><Play size={13} fill="currentColor" /> Build <span>⌘ B</span></button>
               <button className="toolbar-button settings-button" aria-label="Project settings" onClick={() => setInspectorTab("profile")}><Settings2 size={15} /></button>
             </div>
@@ -901,24 +1028,29 @@ function App() {
               <div className="panel-resizer" />
               <section className="bottom-panel">
                 <div className="panel-tabs">
-                  {["Problems", "Output", "Build Output", "Terminal", "Artifacts"].map((tab) => <button className={activePanel === tab ? "active" : ""} key={tab} onClick={() => setActivePanel(tab)}>{tab}{tab === "Problems" && <span className="problem-count">{compilerDiagnostics(buildLogs).length}</span>}</button>)}
+                  {["Problems", "Output", "Build Output", "Serial Monitor", "Terminal", "Artifacts"].map((tab) => <button className={activePanel === tab ? "active" : ""} key={tab} onClick={() => setActivePanel(tab)}>{tab}{tab === "Problems" && <span className="problem-count">{compilerDiagnostics(buildLogs).length}</span>}{tab === "Serial Monitor" && serialConnected && <span className="serial-live-dot" />}</button>)}
                   <div className="panel-tab-spacer" />
                   <button className="panel-icon" title="Maximize panel"><PanelBottom size={14} /></button>
                   <button className="panel-icon" title="Close panel" onClick={() => showNotice("The bottom panel stays available for build history.")}><X size={14} /></button>
                 </div>
                 <div className="panel-content">
-                  {activePanel === "Build Output" ? <BuildOutput environment={environment} board={board} build={activeBuild} logs={buildLogs} loading={buildLoading} submitting={buildSubmitting} onBuild={requestBuild} onDownload={(id) => void api.downloadArtifact(id).catch((error) => showNotice(error instanceof Error ? error.message : "Artifact download failed."))} /> : activePanel === "Terminal" ? <TerminalView /> : activePanel === "Artifacts" ? <ArtifactsView build={activeBuild} onDownload={(id) => void api.downloadArtifact(id).catch((error) => showNotice(error instanceof Error ? error.message : "Artifact download failed."))} /> : <OutputView activePanel={activePanel} logs={buildLogs} />}
+                  {activePanel === "Build Output" ? <BuildOutput environment={environment} board={board} build={activeBuild} logs={buildLogs} loading={buildLoading} submitting={buildSubmitting} onBuild={requestBuild} onCancel={(id) => void handleCancelBuild(id)} onDownload={(id) => void api.downloadArtifact(id).catch((error) => showNotice(error instanceof Error ? error.message : "Artifact download failed."))} /> : activePanel === "Serial Monitor" ? <SerialMonitorView caps={hardwareCaps} connected={serialConnected} portInfo={serialPortInfo} baudRate={serialBaudRate} statusText={serialStatusText} output={serialOutput} onBaudChange={setSerialBaudRate} onToggleConnect={() => void toggleSerialConnection()} onSend={(text, nl) => void sendSerialLine(text, nl)} onClear={() => setSerialOutput("")} /> : activePanel === "Terminal" ? <TerminalView /> : activePanel === "Artifacts" ? <ArtifactsView build={activeBuild} onDownload={(id) => void api.downloadArtifact(id).catch((error) => showNotice(error instanceof Error ? error.message : "Artifact download failed."))} /> : <OutputView activePanel={activePanel} logs={buildLogs} />}
                 </div>
               </section>
             </main>
 
             <aside className="inspector">
-              <div className="inspector-header"><span>DEVICE & BUILD</span><span className="preview-badge">PHASE 3</span><button onClick={() => setInspectorTab("profile")}><SlidersHorizontal size={15} /></button></div>
+              <div className="inspector-header"><span>DEVICE & BUILD</span><span className="preview-badge">PHASE 5</span><button onClick={() => setInspectorTab("profile")}><SlidersHorizontal size={15} /></button></div>
               <div className="inspector-tabs"><button className={inspectorTab === "profile" ? "active" : ""} onClick={() => setInspectorTab("profile")}>Profile</button><button className={inspectorTab === "hardware" ? "active" : ""} onClick={() => setInspectorTab("hardware")}>Hardware</button><button className={inspectorTab === "builds" ? "active" : ""} onClick={() => setInspectorTab("builds")}>History</button></div>
-              {inspectorTab === "profile" ? <ProfilePanel environment={environment} boardOptions={boardOptions} sdkOptions={sdkOptions} selectedBoardId={selectedBoardId} selectedSdkId={selectedSdkId} selectedProfileKey={selectedProfileKey} selectedSdk={selectedSdk} selectedProfile={selectedBuildOption} savedProfile={projectBuildProfile} loading={profileLoading} saving={profileSaving} changed={profileHasChanges} error={profileError} onBoardChange={(id) => void handleBoardSelection(id)} onSdkChange={handleSdkSelection} onProfileChange={setSelectedProfileKey} onSave={() => void applyBuildProfile()} /> : inspectorTab === "hardware" ? <HardwarePanel board={board} boardDetails={boardOptions.find((item) => item.id === selectedBoardId) ?? null} onConnect={() => showNotice("Web Serial flashing is not connected yet.")} /> : <HistoryPanel builds={builds} selectedBuildId={activeBuild?.id ?? ""} loading={buildLoading} onSelect={(job) => void selectBuild(job)} />}
+              {inspectorTab === "profile" ? <ProfilePanel environment={environment} boardOptions={boardOptions} sdkOptions={sdkOptions} selectedBoardId={selectedBoardId} selectedSdkId={selectedSdkId} selectedProfileKey={selectedProfileKey} selectedSdk={selectedSdk} selectedProfile={selectedBuildOption} savedProfile={projectBuildProfile} loading={profileLoading} saving={profileSaving} changed={profileHasChanges} error={profileError} onBoardChange={(id) => void handleBoardSelection(id)} onSdkChange={handleSdkSelection} onProfileChange={setSelectedProfileKey} onSave={() => void applyBuildProfile()} /> : inspectorTab === "hardware" ? <HardwarePanel board={board} boardDetails={boardOptions.find((item) => item.id === selectedBoardId) ?? null} caps={hardwareCaps} connected={serialConnected} portInfo={serialPortInfo} flashResult={flashResult} flashError={flashError} flashPreparing={flashPreparing} onConnect={() => void toggleSerialConnection()} onFlash={() => void handleFlashRun()} onDownload={(id) => void api.downloadArtifact(id).catch((error) => showNotice(error instanceof Error ? error.message : "Artifact download failed."))} /> : <HistoryPanel builds={builds} selectedBuildId={activeBuild?.id ?? ""} loading={buildLoading} onSelect={(job) => void selectBuild(job)} />}
             </aside>
           </div>
-          <footer className="statusbar"><div className="status-left"><span><GitBranch size={13} /> Project</span><span><CircleDot size={12} /> No build diagnostics</span><span><Activity size={13} /> {files.length} project file{files.length === 1 ? "" : "s"}</span></div><div className="status-right"><span>UTF-8</span><span>LF</span><span>{activeFile?.language.toUpperCase() ?? "TEXT"}</span><span><Bell size={13} /></span></div></footer>
+          {(() => {
+            const diagnostics = compilerDiagnostics(buildLogs);
+            const errCount = diagnostics.filter((d) => d.severity === "error").length;
+            const warnCount = diagnostics.filter((d) => d.severity === "warning").length;
+            return <footer className="statusbar"><div className="status-left"><span><GitBranch size={13} /> Project</span><span><CircleDot size={12} /> {diagnostics.length ? `${errCount} error${errCount === 1 ? "" : "s"}, ${warnCount} warning${warnCount === 1 ? "" : "s"}` : "No build diagnostics"}</span><span><Activity size={13} /> {files.length} project file{files.length === 1 ? "" : "s"}</span><span><Plug size={12} /> {serialConnected ? serialPortInfo?.label ?? "USB connected" : hardwareCaps.statusLabel}</span></div><div className="status-right"><span>UTF-8</span><span>LF</span><span>{activeFile?.language.toUpperCase() ?? "TEXT"}</span><span><Bell size={13} /></span></div></footer>;
+          })()}
         </>
       )}
 
@@ -933,7 +1065,35 @@ function App() {
           </form>
         </section>
       </div>}
-      {searchOpen && <div className="search-overlay"><div className="search-box"><Search size={16} /><input autoFocus placeholder="Search files, symbols, and commands…" onKeyDown={(event) => { if (event.key === "Escape") setSearchOpen(false); }} /><kbd>ESC</kbd><button onClick={() => setSearchOpen(false)}><X size={14} /></button></div><div className="search-hint">Search within the open project.</div></div>}
+      {searchOpen && (() => {
+        const q = searchQuery.trim().toLowerCase();
+        const matches = files
+          .filter((item) => !item.is_directory && (!q || item.path.toLowerCase().includes(q)))
+          .slice(0, 12);
+        return <div className="search-overlay">
+          <div className="search-box">
+            <Search size={16} />
+            <input
+              autoFocus
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder="Search project files by path… (Ctrl+P)"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") setSearchOpen(false);
+                else if (event.key === "Enter" && matches[0]) {
+                  void openFile(matches[0].id);
+                  setSearchOpen(false);
+                }
+              }}
+            />
+            <kbd>ESC</kbd>
+            <button onClick={() => setSearchOpen(false)}><X size={14} /></button>
+          </div>
+          <div className="search-results">
+            {matches.length ? matches.map((item) => <button key={item.id} className="search-result-row" onClick={() => { void openFile(item.id); setSearchOpen(false); }}><FileIcon path={item.path} /><span>{item.path}</span></button>) : <div className="search-hint">{files.length ? "No matching project files." : "Open a project to search its files."}</div>}
+          </div>
+        </div>;
+      })()}
       {notice && <div className="toast"><CircleAlert size={16} /><span>{notice}</span><button onClick={() => setNotice("")}><X size={14} /></button></div>}
     </div>
   );
@@ -1187,17 +1347,124 @@ function ProfilePanel({
   </div>;
 }
 
-function HardwarePanel({ board, boardDetails, onConnect }: { board: string; boardDetails: BoardOption | null; onConnect: () => void }) {
+function HardwarePanel({
+  board,
+  boardDetails,
+  caps,
+  connected,
+  portInfo,
+  flashResult,
+  flashError,
+  flashPreparing,
+  onConnect,
+  onFlash,
+  onDownload,
+}: {
+  board: string;
+  boardDetails: BoardOption | null;
+  caps: HardwareCapabilities;
+  connected: boolean;
+  portInfo: SerialPortInfoSummary | null;
+  flashResult: FlashPreparationResult | null;
+  flashError: string;
+  flashPreparing: boolean;
+  onConnect: () => void;
+  onFlash: () => void;
+  onDownload: (artifactId: string) => void;
+}) {
   const architecture = boardDetails?.metadata_json.architecture;
   const supportedEnvironments = boardDetails?.metadata_json.supported_environments;
-  return <div className="inspector-body"><div className="panel-label">BOARD DETAILS</div><div className="hardware-card"><div className="board-illustration"><Cpu size={30} /><span className="pin pin-a" /><span className="pin pin-b" /><span className="pin pin-c" /></div><strong>{board}</strong><small>{boardDetails ? `${boardDetails.vendor} · ${boardDetails.key}` : "No target board configured"}</small></div><div className="detail-row"><span>Microcontroller</span><strong>{boardDetails?.mcu ?? "Not configured"}</strong></div><div className="detail-row"><span>Architecture</span><strong>{typeof architecture === "string" ? architecture : "Not configured"}</strong></div><div className="detail-row"><span>Frameworks</span><strong>{Array.isArray(supportedEnvironments) ? supportedEnvironments.join(", ") : "Not configured"}</strong></div><div className="detail-row"><span>USB device</span><strong>No connection</strong></div><div className="inspector-separator" /><div className="device-connect"><span className="connect-icon"><Bolt size={17} /></span><div><strong>Browser flashing unavailable</strong><small>Web Serial support comes later</small></div><button onClick={onConnect}>Details</button></div><p className="muted-note">No USB device has been requested or accessed. Board-specific flashing is a later phase.</p></div>;
+  return <div className="inspector-body">
+    <div className="panel-label">BOARD DETAILS</div>
+    <div className="hardware-card"><div className="board-illustration"><Cpu size={30} /><span className="pin pin-a" /><span className="pin pin-b" /><span className="pin pin-c" /></div><strong>{board}</strong><small>{boardDetails ? `${boardDetails.vendor} · ${boardDetails.key}` : "No target board configured"}</small></div>
+    <div className="detail-row"><span>Microcontroller</span><strong>{boardDetails?.mcu ?? "Not configured"}</strong></div>
+    <div className="detail-row"><span>Architecture</span><strong>{typeof architecture === "string" ? architecture : "Not configured"}</strong></div>
+    <div className="detail-row"><span>Frameworks</span><strong>{Array.isArray(supportedEnvironments) ? supportedEnvironments.join(", ") : "Not configured"}</strong></div>
+    <div className="detail-row"><span>Browser USB</span><strong>{caps.statusLabel}</strong></div>
+    <div className="detail-row"><span>USB device</span><strong>{connected ? portInfo?.label ?? "Connected" : "No connection"}</strong></div>
+    <div className="inspector-separator" />
+    <div className="device-connect">
+      <span className={`connect-icon ${connected ? "connected" : ""}`}>{connected ? <Unplug size={16} /> : <Plug size={16} />}</span>
+      <div><strong>{connected ? "Serial port open" : "Web Serial"}</strong><small>{caps.directSerialSupported ? "Explicit port permission" : `${caps.browserFamily} · fallback mode`}</small></div>
+      <button disabled={!caps.directSerialSupported && !connected} onClick={onConnect}>{connected ? "Disconnect" : "Connect"}</button>
+    </div>
+    <button className="manage-button profile-save" disabled={flashPreparing} onClick={onFlash}>
+      {flashPreparing ? <LoaderCircle size={14} className="spinning" /> : <Bolt size={14} />}
+      {flashPreparing ? "Verifying firmware…" : "Verify & Prepare Flash"}
+      <ChevronRight size={14} />
+    </button>
+    {flashError && <div className="profile-error"><CircleAlert size={13} /><span>{flashError}</span></div>}
+    {flashResult && <div className="flash-plan">
+      <div className="panel-label">VERIFIED FLASH MANIFEST · {flashResult.manifest.protocol.toUpperCase()}</div>
+      {flashResult.verifiedFiles.map((file) => <button key={file.artifactId} className="flash-file-row" onClick={() => onDownload(file.artifactId)}>
+        <ArrowDownToLine size={12} />
+        <span><strong>{file.name}</strong><small>{file.role}{file.offset ? ` @ ${file.offset}` : ""} · SHA-256 OK</small></span>
+      </button>)}
+      <p className="muted-note">{flashResult.nextStepMessage}</p>
+      <pre className="flash-cli-hint">{flashResult.cliCommandHint}</pre>
+    </div>}
+    <p className="muted-note">{caps.recommendation}</p>
+  </div>;
+}
+
+function SerialMonitorView({
+  caps,
+  connected,
+  portInfo,
+  baudRate,
+  statusText,
+  output,
+  onBaudChange,
+  onToggleConnect,
+  onSend,
+  onClear,
+}: {
+  caps: HardwareCapabilities;
+  connected: boolean;
+  portInfo: SerialPortInfoSummary | null;
+  baudRate: number;
+  statusText: string;
+  output: string;
+  onBaudChange: (baud: number) => void;
+  onToggleConnect: () => void;
+  onSend: (text: string, appendNewline: boolean) => void;
+  onClear: () => void;
+}) {
+  const [tx, setTx] = useState("");
+  const [appendNewline, setAppendNewline] = useState(true);
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!tx) return;
+    onSend(tx, appendNewline);
+    setTx("");
+  }
+  return <div className="serial-monitor">
+    <div className="serial-toolbar">
+      <button className={`serial-connect-btn ${connected ? "connected" : ""}`} disabled={!caps.directSerialSupported && !connected} onClick={onToggleConnect}>
+        {connected ? <Unplug size={12} /> : <Plug size={12} />}
+        {connected ? "Disconnect" : "Connect Board"}
+      </button>
+      <select value={baudRate} disabled={connected} onChange={(event) => onBaudChange(Number(event.target.value))} aria-label="Serial baud rate">
+        {COMMON_BAUD_RATES.map((rate) => <option key={rate} value={rate}>{rate} baud</option>)}
+      </select>
+      <button className="serial-clear-btn" onClick={onClear}>Clear</button>
+      <span className="serial-status">{connected ? `${portInfo?.label ?? "Connected"} · ` : ""}{statusText}</span>
+    </div>
+    {!caps.directSerialSupported && <div className="serial-compat-banner"><CircleAlert size={13} /><span>{caps.recommendation}</span></div>}
+    <pre className="serial-output">{output || (connected ? "Listening for incoming serial data…\n" : "Connect a microcontroller board via USB to view live serial output.\n")}</pre>
+    <form className="serial-send-row" onSubmit={submit}>
+      <input value={tx} disabled={!connected} onChange={(event) => setTx(event.target.value)} placeholder={connected ? "Send command to board…" : "Connect a board to send serial input"} />
+      <label className="serial-nl-toggle"><input type="checkbox" checked={appendNewline} onChange={(event) => setAppendNewline(event.target.checked)} /> CRLF</label>
+      <button type="submit" disabled={!connected || !tx}><Send size={12} /> Send</button>
+    </form>
+  </div>;
 }
 
 function HistoryPanel({ builds, selectedBuildId, loading, onSelect }: { builds: BuildJob[]; selectedBuildId: string; loading: boolean; onSelect: (job: BuildJob) => void }) {
   return <div className="inspector-body"><div className="panel-label history-label">BUILD HISTORY</div>{loading && builds.length === 0 ? <div className="history-empty"><LoaderCircle size={17} className="spinning" /><span>Loading builds…</span></div> : builds.length === 0 ? <div className="history-empty"><History size={18} /><strong>No builds yet</strong><span>Queued and completed cloud builds appear here.</span></div> : <div className="build-history-list">{builds.map((job) => <button key={job.id} className={`build-history-item ${selectedBuildId === job.id ? "selected" : ""}`} onClick={() => onSelect(job)}><span className={`build-state-dot ${job.status}`} /><span className="build-history-main"><strong>{job.sdk_name ?? job.environment} {job.sdk_version ?? ""}</strong><small>{job.board_name ?? job.project_name}</small></span><span className={`build-history-status ${job.status}`}>{job.status.replace("_", " ")}</span></button>)}</div>}</div>;
 }
 
-function BuildOutput({ environment, board, build, logs, loading, submitting, onBuild, onDownload }: { environment: string; board: string; build: BuildJob | null; logs: string; loading: boolean; submitting: boolean; onBuild: () => void; onDownload: (artifactId: string) => void }) {
+function BuildOutput({ environment, board, build, logs, loading, submitting, onBuild, onCancel, onDownload }: { environment: string; board: string; build: BuildJob | null; logs: string; loading: boolean; submitting: boolean; onBuild: () => void; onCancel: (buildId: string) => void; onDownload: (artifactId: string) => void }) {
   const status = build?.status ?? "idle";
   const statusLabel = status === "idle" ? "No cloud build has run" : status === "succeeded" ? "Build succeeded" : status === "failed" ? "Build failed" : status === "timed_out" ? "Build timed out" : status === "cancelled" ? "Build cancelled" : status === "queued" ? "Build queued" : "Compilation running";
   const statusIcon = status === "succeeded" ? <CircleCheck size={13} /> : status === "failed" || status === "timed_out" ? <CircleAlert size={13} /> : <Activity size={12} />;
@@ -1205,7 +1472,7 @@ function BuildOutput({ environment, board, build, logs, loading, submitting, onB
   const errorCount = diagnostics.filter((item) => item.severity === "error").length;
   const warningCount = diagnostics.filter((item) => item.severity === "warning").length;
   return <div className="build-output" aria-live="polite">
-    <div className="build-status-line"><span className={`build-empty-icon ${status}`}>{statusIcon}</span><strong>{loading && !build ? "Loading build history…" : statusLabel}</strong><span className="build-output-spacer" /><span className="build-chip">{environment}</span><span className="build-chip board-chip">{board}</span></div>
+    <div className="build-status-line"><span className={`build-empty-icon ${status}`}>{statusIcon}</span><strong>{loading && !build ? "Loading build history…" : statusLabel}</strong><span className="build-output-spacer" />{build?.status === "queued" && <button className="build-cancel-btn" onClick={() => onCancel(build.id)}>Cancel</button>}<span className="build-chip">{environment}</span><span className="build-chip board-chip">{board}</span></div>
     {!build ? <div className="output-placeholder"><div className="terminal-mark"><TerminalSquare size={22} /></div><strong>{loading ? "Checking build history" : "No cloud build has run"}</strong><span>Save a compatible profile and use Build to request an isolated worker job.</span><button onClick={onBuild} disabled={loading || submitting}><Play size={12} fill="currentColor" />{submitting ? "Queueing…" : "Build project"}</button></div> : <div className="build-result">
       <div className="build-result-heading"><div><strong>{build.project_name}</strong><span>Build ID <code>{build.id}</code></span></div><span className={`build-result-status ${build.status}`}>{build.status.replace("_", " ")}</span></div>
       <div className="build-result-meta"><span>{build.sdk_name ?? build.environment} {build.sdk_version ?? ""}</span><span>{build.board_name ?? "Board not set"}</span><span>Queued {new Date(build.created_at).toLocaleString()}</span>{build.started_at && <span>Started {new Date(build.started_at).toLocaleString()}</span>}{build.finished_at && <span>Finished {new Date(build.finished_at).toLocaleString()}</span>}</div>

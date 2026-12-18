@@ -15,8 +15,9 @@ from app.compiler.adapters.common import AdapterError
 from app.config import get_settings
 from app.database import get_db
 from app.models import BuildArtifact, BuildJob, Project, ProjectFile, ProjectSdkMapping, SdkRegistry
-from app.schemas.builds import BuildArtifactRead, BuildJobRead, BuildLogsRead
+from app.schemas.builds import BuildArtifactRead, BuildJobRead, BuildLogsRead, FlashManifestRead
 from app.services.authentication import Principal
+from app.services.flash_manifest import build_flash_manifest
 from app.services.project_build import create_project_build_plan
 from app.storage.object_store import ObjectNotFound, ObjectStorageError, get_object_storage
 
@@ -87,7 +88,7 @@ def submit_build(
         raise HTTPException(status_code=422, detail="Add project source files before building")
 
     try:
-        plan = create_project_build_plan(db, project, {item.path for item in files})
+        plan = create_project_build_plan(db, project, {item.path for item in source_files})
     except AdapterError as exc:
         message = str(exc)
         code = status.HTTP_409_CONFLICT if "pinned by immutable SHA-256 digest" in message else status.HTTP_422_UNPROCESSABLE_ENTITY
@@ -244,3 +245,58 @@ def download_artifact(
         media_type="application/octet-stream",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
+
+
+@build_router.post("/builds/{build_id}/cancel", response_model=BuildJobRead)
+def cancel_build(
+    build_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+) -> BuildJobRead:
+    job = db.scalar(
+        select(BuildJob).join(Project).where(BuildJob.id == build_id, Project.owner_id == principal.id)
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="Build not found")
+    if job.status != "queued":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Only queued builds can be cancelled directly (current status: {job.status})",
+        )
+    source_key = (job.toolchain_snapshot or {}).get("source_archive_key")
+    job.status = "cancelled"
+    job.error_summary = "Cancelled by user before compilation started"
+    job.finished_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(job)
+    if isinstance(source_key, str):
+        try:
+            get_object_storage().delete(source_key)
+        except ObjectStorageError:
+            logger.warning("Could not delete cancelled build source snapshot for build_id=%s", build_id)
+    project = db.get(Project, job.project_id)
+    return _build_read(db, job, project)
+
+
+@build_router.get("/builds/{build_id}/flash-manifest", response_model=FlashManifestRead)
+def get_flash_manifest(
+    build_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+) -> FlashManifestRead:
+    job = db.scalar(
+        select(BuildJob).join(Project).where(BuildJob.id == build_id, Project.owner_id == principal.id)
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="Build not found")
+    if job.status != "succeeded":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Flash manifest requires a succeeded build (current status: {job.status})",
+        )
+    project = db.get(Project, job.project_id)
+    artifacts = list(db.scalars(
+        select(BuildArtifact).where(BuildArtifact.build_id == job.id).order_by(BuildArtifact.created_at)
+    ).all())
+    manifest = build_flash_manifest(job, project, artifacts)
+    return FlashManifestRead.model_validate(manifest)

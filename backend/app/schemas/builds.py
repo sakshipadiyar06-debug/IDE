@@ -37,3 +37,36 @@ class BuildJobRead(BaseModel):
 class BuildLogsRead(BaseModel):
     build_id: uuid.UUID
     logs: str
+
+
+class FlashImageEntry(BaseModel):
+    artifact_id: uuid.UUID
+    name: str
+    artifact_type: Literal["bin", "hex", "elf", "uf2", "mpy"]
+    role: str
+    offset: str | None
+    size_bytes: int
+    sha256: str
+    download_path: str
+
+
+class FlashManifestRead(BaseModel):
+    build_id: uuid.UUID
+    project_id: uuid.UUID
+    environment: str
+    board_key: str
+    board_name: str
+    mcu: str
+    architecture: str
+    sdk_name: str | None
+    sdk_version: str | None
+    protocol: str
+    transport: str
+    flash_mode: str
+    requires_existing_firmware: bool
+    reset_strategy: str
+    recommended_baud: int
+    browser_driver_status: str
+    images: list[FlashImageEntry]
+    warnings: list[str]
+

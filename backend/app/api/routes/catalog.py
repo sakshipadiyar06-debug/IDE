@@ -105,3 +105,30 @@ def list_sdks(
         if entry.build_profiles:
             results.append(entry)
     return results
+
+
+@router.get("/boards/{board_id}", response_model=BoardRead)
+def get_board(
+    board_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _: Principal = Depends(get_current_principal),
+) -> BoardRead:
+    board = db.get(Board, board_id)
+    if board is None or not board.is_active:
+        raise HTTPException(status_code=404, detail="Board not found")
+    return BoardRead.model_validate(board)
+
+
+@router.get("/sdks/{sdk_id}", response_model=SdkRead)
+def get_sdk(
+    sdk_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _: Principal = Depends(get_current_principal),
+) -> SdkRead:
+    sdk = db.get(SdkRegistry, sdk_id)
+    if sdk is None or not sdk.is_active:
+        raise HTTPException(status_code=404, detail="SDK not found")
+    board_ids = set(db.scalars(select(SdkBoardCompatibility.board_id).where(SdkBoardCompatibility.sdk_id == sdk.id)).all())
+    compatible_boards = db.scalars(select(Board).where(Board.id.in_(board_ids), Board.is_active.is_(True))).all() if board_ids else []
+    board_keys = {item.key for item in compatible_boards}
+    return _sdk_read(sdk, board_keys)

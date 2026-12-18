@@ -84,12 +84,14 @@ Vite proxies `/api` to the local FastAPI service. Compose creates the local deve
 - `GET /api/v1/projects/{project_id}/files`
 - `POST /api/v1/projects/{project_id}/files`
 - `GET`, `PUT`, `PATCH`, `DELETE /api/v1/projects/{project_id}/files/{file_id}`
-- `GET /api/v1/boards?environment=...`
-- `GET /api/v1/sdks?environment=...&board_id=...`
+- `GET /api/v1/boards?environment=...`, `GET /api/v1/boards/{board_id}`
+- `GET /api/v1/sdks?environment=...&board_id=...`, `GET /api/v1/sdks/{sdk_id}`
 - `GET`, `PUT /api/v1/projects/{project_id}/sdk`
 - `POST`, `GET /api/v1/projects/{project_id}/builds`
 - `GET /api/v1/builds/{build_id}`
+- `POST /api/v1/builds/{build_id}/cancel`
 - `GET /api/v1/builds/{build_id}/logs`
+- `GET /api/v1/builds/{build_id}/flash-manifest`
 - `GET /api/v1/artifacts/{artifact_id}/download`
 
 The website uses cookie sessions. Swagger and other API clients can also use a bearer token. Project ownership comes from the verified token subject, never from a user ID sent by the browser. A second account cannot read the first account's project.
@@ -106,7 +108,7 @@ Build snapshots default to 20 MiB total, artifacts to 50 MiB each, and compile t
 | 2 | Hierarchical project files, Monaco file operations, autosave, revision checks | Implemented locally; local volume, Supabase Storage, or S3 adapter |
 | 3 | SDK/board registry and project build profiles | Catalog, compatibility APIs, project selection, and adapter resolution implemented locally |
 | 4 | Isolated Docker builds, job queue, logs, artifacts | Build API and cloud worker code implemented; no cloud worker or trusted image digests are provisioned |
-| 5 | Web Serial/WebUSB, board-specific flashing, serial monitor | Planned; no device access is attempted yet |
+| 5 | Browser compatibility layer, Web Serial Monitor, SHA-256-verified flash manifest workflow | Implemented; wire-protocol flash drivers (e.g. `esptool-js`) remain optional/staged |
 | 6 | AWS deployment, monitoring, cost controls, browser compatibility release | Architecture documented; resources not provisioned |
 
 The dark IDE workspace is retained and edits now persist through the file API. Board and SDK choices persist with each project. Build history, status, compiler logs, and artifact download views use the backend APIs. The catalog has no pinned container image digests, so no firmware compilation can run yet. No device access is attempted.
